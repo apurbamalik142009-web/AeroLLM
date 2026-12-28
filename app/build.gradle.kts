@@ -63,4 +63,5 @@ dependencies {
     implementation(libs.androidx.splash.screen)
 
     implementation(libs.vinchamp77.buildutils)
+    implementation("com.google.mediapipe:tasks-genai:0.10.22")
 }
