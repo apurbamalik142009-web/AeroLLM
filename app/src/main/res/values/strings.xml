@@ -1,3 +1,4 @@
 <resources>
     <string name="app_name">AeroLLM</string>
+    <string name="hello_androld">Welcome to AeroLLM</string>
 </resources>
