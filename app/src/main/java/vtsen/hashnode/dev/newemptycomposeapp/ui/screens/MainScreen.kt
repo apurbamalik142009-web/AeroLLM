@@ -24,7 +24,7 @@ import vtsen.hashnode.dev.newemptycomposeapp.ui.theme.NewEmptyComposeAppTheme
 
 @Composable
 fun MainScreen() {
-    Text(text = stringResource(id = R.string.hello_android))
+Text(text = "Welcome to AeroLLM")
 }
 
 @Preview(showBackground = true)
