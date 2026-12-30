@@ -2,17 +2,16 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
 
     <application
         android:allowBackup="true"
-        android:icon="@drawable/aerollm_logo"
-        android:label="@string/app_name"
-        android:roundIcon="@drawable/aerollm_logo"
+        android:label="AeroLLM"
         android:supportsRtl="true"
-        android:theme="@style/Theme.App.Starting">
-
+        android:theme="@android:style/Theme.Material.Light.NoActionBar">
         <activity
-            android:name=".ui.MainActivity"
+            android:name=".MainActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize"
             android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
@@ -20,6 +19,4 @@
             </intent-filter>
         </activity>
     </application>
-
 </manifest>
-
