@@ -1561,7 +1561,7 @@ fun GeminiStyleDrawer(
                 IconButton(onClick = onDismiss) { Icon(Icons.Default.Close, null) }
             }
 
-            DrawerItem(Icons.Default.EditSquare, "New chat") { onNewChat() }
+            DrawerItem(Icons.Default.Add, "New chat") { onNewChat() }
             OutlinedTextField(
                 value = state.searchQuery,
                 onValueChange = onSearchChange,
