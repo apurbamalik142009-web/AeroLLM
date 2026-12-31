@@ -1672,7 +1672,7 @@ fun GeminiStyleDrawer(
                     .fillMaxWidth()
                     .padding(vertical = 6.dp),
             )
-            DrawerItem(Icons.Default.Image, "Images") { onSelectTab("Images") }
+            DrawerItem(Icons.Default.PhotoLibrary, "Images") { onSelectTab("Images") }
             DrawerItem(Icons.Default.CollectionsBookmark, "Library") { onSelectTab("Library") }
 
             HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
