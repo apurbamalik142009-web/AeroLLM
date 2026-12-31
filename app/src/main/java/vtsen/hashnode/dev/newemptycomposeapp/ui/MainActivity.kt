@@ -99,6 +99,7 @@ import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
 private const val DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
+private const val IMAGE_DIR_NAME = "chat_images"
 
 data class ChatMessage(
     val id: String = UUID.randomUUID().toString(),
@@ -213,6 +214,40 @@ class AeroViewModel : ViewModel() {
             activeSessionId = activeId,
             notebooks = notebooks,
         )
+
+        // Restore saved images from disk (runs once, in background)
+        viewModelScope.launch(Dispatchers.IO) {
+            val hasImages = initialSessions.any { s ->
+                s.messages.any { it.attachmentType == "image" || it.attachmentType == "camera" }
+            }
+            if (!hasImages) return@launch
+            val imageMap = HashMap<String, String>()
+            initialSessions.forEach { s ->
+                s.messages.forEach { m ->
+                    if (m.attachmentType == "image" || m.attachmentType == "camera") {
+                        loadImageBase64(context, m.id)?.let { imageMap[m.id] = it }
+                    }
+                }
+            }
+            if (imageMap.isEmpty()) return@launch
+            withContext(Dispatchers.Main) {
+                _uiState.update { st ->
+                    st.copy(
+                        sessions = st.sessions.map { session ->
+                            session.copy(
+                                messages = session.messages.map { msg ->
+                                    val loaded = imageMap[msg.id]
+                                    if (msg.imageBase64.isNullOrBlank() && loaded != null) {
+                                        msg.copy(imageBase64 = loaded)
+                                    } else msg
+                                }
+                            )
+                        }
+                    )
+                }
+            }
+        }
+
         if (!offlinePath.isNullOrBlank()) {
             loadOfflineModel(context, Uri.parse(offlinePath), offlineName ?: "Model", silent = true)
         }
@@ -220,6 +255,15 @@ class AeroViewModel : ViewModel() {
 
     private fun persist(context: Context) {
         val st = _uiState.value
+        // Save image attachments to disk before writing session metadata
+        st.sessions.forEach { session ->
+            session.messages.forEach { msg ->
+                val b64 = msg.imageBase64
+                if (!b64.isNullOrBlank() && (msg.attachmentType == "image" || msg.attachmentType == "camera")) {
+                    saveImageBase64(context, msg.id, b64)
+                }
+            }
+        }
         val prefs = context.getSharedPreferences(prefsName, Context.MODE_PRIVATE)
         prefs.edit()
             .putString("mode", st.mode)
@@ -347,6 +391,13 @@ class AeroViewModel : ViewModel() {
 
     fun deleteSession(context: Context, sessionId: String) {
         if (sessionId == _uiState.value.activeSessionId) stopGeneration()
+        val toDelete = _uiState.value.sessions.firstOrNull { it.id == sessionId }
+        // Clean up saved images for deleted session's messages
+        toDelete?.messages?.forEach { msg ->
+            if (msg.attachmentType == "image" || msg.attachmentType == "camera") {
+                deleteImageFile(context, msg.id)
+            }
+        }
         _uiState.update { st ->
             val remaining = st.sessions.filterNot { it.id == sessionId }
             val safeSessions = if (remaining.isEmpty()) listOf(ChatSession(title = "New chat")) else remaining
@@ -358,6 +409,13 @@ class AeroViewModel : ViewModel() {
 
     fun clearAllHistory(context: Context) {
         stopGeneration()
+        // Remove all saved chat images
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val dir = File(context.filesDir, IMAGE_DIR_NAME)
+                if (dir.exists()) dir.listFiles()?.forEach { it.delete() }
+            }
+        }
         val fresh = ChatSession(title = "New chat")
         _uiState.update {
             it.copy(
@@ -375,6 +433,25 @@ class AeroViewModel : ViewModel() {
 
     fun cancelEditMessage() {
         _uiState.update { it.copy(editingMessageId = null) }
+    }
+
+    private fun createOfflineOptions(modelPath: String): LlmInference.LlmInferenceOptions {
+        val builder = LlmInference.LlmInferenceOptions.builder()
+            .setModelPath(modelPath)
+            .setMaxTokens(1024)
+        // Prefer the new LiteRT CPU path. Older MediaPipe builds don't have setPreferredBackend,
+        // so we call it through reflection and ignore failures.
+        try {
+            val backendClass = Class.forName("com.google.mediapipe.tasks.genai.llminference.LlmInference\$Backend")
+            val cpuEnum = backendClass.enumConstants?.firstOrNull { (it as? Enum<*>)?.name == "CPU" }
+            if (cpuEnum != null) {
+                val setPreferred = builder.javaClass.getMethod("setPreferredBackend", backendClass)
+                setPreferred.invoke(builder, cpuEnum)
+            }
+        } catch (_: Throwable) {
+            // Older MediaPipe version - use default backend
+        }
+        return builder.build()
     }
 
     fun loadOfflineModel(context: Context, uri: Uri, displayName: String, silent: Boolean = false) {
@@ -398,10 +475,7 @@ class AeroViewModel : ViewModel() {
                         tempFile.delete()
                     }
                 }
-                val options = LlmInference.LlmInferenceOptions.builder()
-                    .setModelPath(localFile.absolutePath)
-                    .setMaxTokens(1024)
-                    .build()
+                val options = createOfflineOptions(localFile.absolutePath)
                 engineLock.withLock {
                     offlineEngine?.close()
                     offlineEngine = null
@@ -759,6 +833,27 @@ class AeroViewModel : ViewModel() {
         }
     }
 
+    private fun saveImageBase64(context: Context, messageId: String, base64: String) {
+        runCatching {
+            val dir = File(context.filesDir, IMAGE_DIR_NAME).apply { mkdirs() }
+            File(dir, "$messageId.b64").writeText(base64)
+        }
+    }
+
+    private fun loadImageBase64(context: Context, messageId: String): String? {
+        return runCatching {
+            val file = File(File(context.filesDir, IMAGE_DIR_NAME), "$messageId.b64")
+            if (file.exists() && file.length() > 0) file.readText() else null
+        }.getOrNull()
+    }
+
+    private fun deleteImageFile(context: Context, messageId: String) {
+        runCatching {
+            val file = File(File(context.filesDir, IMAGE_DIR_NAME), "$messageId.b64")
+            if (file.exists()) file.delete()
+        }
+    }
+
     override fun onCleared() {
         super.onCleared()
         tts?.shutdown()
@@ -861,6 +956,13 @@ fun AeroAppRoot(vm: AeroViewModel = viewModel()) {
             pendingAttachmentType = "pdf"
             pendingPdfText = text
             pendingImageBase64 = null
+            if (text.isBlank()) {
+                Toast.makeText(
+                    context,
+                    "PDF content could not be extracted. Only plain text files are supported.",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
         }
     }
 
@@ -1079,6 +1181,12 @@ fun AeroAppRoot(vm: AeroViewModel = viewModel()) {
                                     fontSize = 12.sp,
                                     color = Color(0xFF6B7280),
                                 )
+                                Spacer(Modifier.height(2.dp))
+                                Text(
+                                    text = "Use official MediaPipe .task models (e.g. Gemma 3 1B)",
+                                    fontSize = 10.sp,
+                                    color = Color(0xFF94A3B8),
+                                )
                             }
                         }
                     }
@@ -1244,14 +1352,29 @@ fun AeroAppRoot(vm: AeroViewModel = viewModel()) {
                         contentAlignment = Alignment.Center,
                     ) {
                         Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            Text(
-                                text = "Hello",
-                                fontSize = 48.sp,
-                                fontWeight = FontWeight.Bold,
-                                color = Color(0xFF1D6BFF),
-                                letterSpacing = (-1).sp,
-                            )
-                            Spacer(Modifier.height(8.dp))
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(40.dp))
+                                    .background(
+                                        Brush.linearGradient(
+                                            colors = listOf(
+                                                Color(0xFF1D6BFF),
+                                                Color(0xFF6C8CFF),
+                                                Color(0xFF9FB4FF),
+                                            )
+                                        )
+                                    )
+                                    .padding(horizontal = 40.dp, vertical = 20.dp),
+                            ) {
+                                Text(
+                                    text = "Hello",
+                                    fontSize = 42.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = Color.White,
+                                    letterSpacing = 1.sp,
+                                )
+                            }
+                            Spacer(Modifier.height(20.dp))
                             Text(
                                 text = "How can I help you today?",
                                 fontSize = 15.sp,
@@ -1961,6 +2084,15 @@ private fun uriToBase64Jpeg(context: Context, uri: Uri): String? {
 private fun readTextPreview(context: Context, uri: Uri): String {
     return runCatching {
         val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return@runCatching ""
+        // Detect real PDF by magic bytes - text extraction from PDF needs a library we don't ship.
+        if (bytes.size >= 4 &&
+            bytes[0] == '%'.code.toByte() &&
+            bytes[1] == 'P'.code.toByte() &&
+            bytes[2] == 'D'.code.toByte() &&
+            bytes[3] == 'F'.code.toByte()
+        ) {
+            return@runCatching ""
+        }
         val head = bytes.take(1024)
         val looksBinary = head.any { b ->
             val c = b.toInt()
