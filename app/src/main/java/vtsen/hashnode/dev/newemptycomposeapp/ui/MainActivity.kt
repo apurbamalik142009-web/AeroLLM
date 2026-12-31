@@ -9,7 +9,6 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import android.graphics.Shadow
 import android.net.Uri
 import android.os.Bundle
 import android.speech.RecognizerIntent
@@ -60,6 +59,7 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.layout.ContentScale
@@ -119,11 +119,11 @@ private const val IMAGE_DIR_NAME = "chat_images"
 
 data class ChatMessage(
     val id: String = UUID.randomUUID().toString(),
-    val role: String, // "user" | "assistant"
+    val role: String,
     val text: String,
     val timestamp: Long = System.currentTimeMillis(),
     val attachmentName: String? = null,
-    val attachmentType: String? = null, // "image" | "pdf" | "camera"
+    val attachmentType: String? = null,
     val imageBase64: String? = null,
 )
 
@@ -144,7 +144,7 @@ data class ApiConfig(
 )
 
 data class AeroUiState(
-    val mode: String = "ONLINE", // "ONLINE" | "OFFLINE"
+    val mode: String = "ONLINE",
     val apiConfig: ApiConfig = ApiConfig(),
     val offlineModelPath: String? = null,
     val offlineModelName: String? = null,
@@ -160,7 +160,7 @@ data class AeroUiState(
     val showApiSettingsDialog: Boolean = false,
     val showHistorySettingsSheet: Boolean = false,
     val showDrawer: Boolean = false,
-    val selectedDrawerTab: String = "Chats", // "Chats" | "Images" | "Library"
+    val selectedDrawerTab: String = "Chats",
     val editingMessageId: String? = null,
     val errorBanner: String? = null,
     val streamTick: Int = 0,
@@ -252,7 +252,6 @@ class AeroViewModel : ViewModel() {
             notebooks = notebooks,
         )
 
-        // Restore saved images from disk
         viewModelScope.launch(Dispatchers.IO) {
             val hasImages = initialSessions.any { s ->
                 s.messages.any { it.attachmentType == "image" || it.attachmentType == "camera" }
@@ -296,7 +295,6 @@ class AeroViewModel : ViewModel() {
 
     private fun persist(context: Context) {
         val st = _uiState.value
-        // Save image attachments to disk off the main thread
         viewModelScope.launch(Dispatchers.IO) {
             st.sessions.forEach { session ->
                 session.messages.forEach { msg ->
@@ -419,7 +417,6 @@ class AeroViewModel : ViewModel() {
         val targetNotebook = notebook ?: _uiState.value.activeNotebookFilter
         val newSession = ChatSession(title = "New chat", notebook = targetNotebook)
         _uiState.update { st ->
-            // Drop other unused blank chats so history stays clean
             val kept = st.sessions.filter { it.messages.isNotEmpty() || it.isPinned }
             st.copy(
                 sessions = listOf(newSession) + kept,
@@ -504,7 +501,6 @@ class AeroViewModel : ViewModel() {
         val builder = LlmInference.LlmInferenceOptions.builder()
             .setModelPath(modelPath)
             .setMaxTokens(1024)
-        // Use the new LiteRT CPU path via reflection so older MediaPipe builds don't break compilation
         try {
             val backendClass = Class.forName("com.google.mediapipe.tasks.genai.llminference.LlmInference\$Backend")
             val cpuEnum = backendClass.enumConstants?.firstOrNull { (it as? Enum<*>)?.name == "CPU" }
@@ -615,7 +611,6 @@ class AeroViewModel : ViewModel() {
                 } else {
                     session.title
                 }
-                // If a notebook filter is active and this chat has none, assign it automatically
                 val assignedNotebook = session.notebook ?: st.activeNotebookFilter
                 session.copy(
                     title = newTitle,
@@ -1563,7 +1558,6 @@ fun ChatGptVoiceOrb(
                 val center = Offset(w / 2f, h / 2f)
                 val baseRadius = w * 0.42f * pulse
 
-                // Outer glow halo
                 drawCircle(
                     brush = Brush.radialGradient(
                         colors = listOf(
@@ -1578,7 +1572,6 @@ fun ChatGptVoiceOrb(
                     center = center,
                 )
 
-                // Expanding ring when listening / speaking / generating
                 if (isActive) {
                     drawCircle(
                         color = Color(0x441D6BFF),
@@ -1588,7 +1581,6 @@ fun ChatGptVoiceOrb(
                     )
                 }
 
-                // Main sphere gradient
                 drawCircle(
                     brush = Brush.radialGradient(
                         colors = listOf(
@@ -1603,22 +1595,21 @@ fun ChatGptVoiceOrb(
                     center = center,
                 )
 
-                // Swirling white/soft-blue cloud layers (ChatGPT-like swirl)
                 rotate(degrees = swirl, pivot = center) {
                     drawCircle(
                         color = Color(0x55FFFFFF),
                         radius = baseRadius * 0.55f,
                         center = Offset(
-                            center.x + cos(0.6f).toFloat() * baseRadius * 0.35f,
-                            center.y + sin(0.6f).toFloat() * baseRadius * 0.18f,
+                            center.x + cos(0.6f) * baseRadius * 0.35f,
+                            center.y + sin(0.6f) * baseRadius * 0.18f,
                         ),
                     )
                     drawCircle(
                         color = Color(0x44DBEAFE),
                         radius = baseRadius * 0.48f,
                         center = Offset(
-                            center.x - cos(0.4f).toFloat() * baseRadius * 0.42f,
-                            center.y + sin(0.4f).toFloat() * baseRadius * 0.25f,
+                            center.x - cos(0.4f) * baseRadius * 0.42f,
+                            center.y + sin(0.4f) * baseRadius * 0.25f,
                         ),
                     )
                     drawCircle(
@@ -1629,7 +1620,6 @@ fun ChatGptVoiceOrb(
                             center.y - sin(PI * 0.4).toFloat() * baseRadius * 0.22f,
                         ),
                     )
-                    // Soft white crescent highlight
                     drawCircle(
                         color = Color(0x88FFFFFF),
                         radius = baseRadius * 0.22f,
@@ -1640,7 +1630,6 @@ fun ChatGptVoiceOrb(
                     )
                 }
 
-                // Subtle glass rim
                 drawCircle(
                     color = Color(0x66FFFFFF),
                     radius = baseRadius,
@@ -1649,7 +1638,6 @@ fun ChatGptVoiceOrb(
                 )
             }
 
-            // Stylish "Hello" centered inside the orb
             Text(
                 text = "Hello",
                 fontSize = 42.sp,
@@ -2128,7 +2116,6 @@ fun GeminiStyleDrawer(
                                 }
                             }
                             Spacer(Modifier.height(2.dp))
-                            // Notebook badge - tap to move this chat to another notebook
                             Box {
                                 Text(
                                     text = session.notebook ?: "No notebook",
