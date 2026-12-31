@@ -1189,7 +1189,7 @@ fun AeroAppRoot(vm: AeroViewModel = viewModel()) {
                                         cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
                                     }
                                 }
-                                AttachmentMenuRow(Icons.Default.Image, "Image / Vision") {
+                                AttachmentMenuRow(Icons.Default.PhotoLibrary, "Image / Vision") {
                                     showAttachMenu = false
                                     imagePicker.launch("image/*")
                                 }
