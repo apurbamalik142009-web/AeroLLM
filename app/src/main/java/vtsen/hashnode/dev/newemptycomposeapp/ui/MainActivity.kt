@@ -9,8 +9,11 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.pdf.PdfRenderer
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.os.ParcelFileDescriptor
 import android.speech.RecognizerIntent
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
@@ -21,6 +24,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.annotation.RequiresApi
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.RepeatMode
@@ -100,6 +104,7 @@ import okhttp3.Request
 import okhttp3.Response
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.BufferedReader
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
@@ -643,7 +648,7 @@ class AeroViewModel : ViewModel() {
                         val msg = "Offline BYOM: No compatible model loaded. Select a model file to run locally."
                         finishAssistantMessage(context, activeId, assistantMsgId, msg, isError = true)
                     } else {
-                        streamSimulated(context, activeId, assistantMsgId, response)
+                        streamLocal(context, activeId, assistantMsgId, response)
                     }
                 } catch (e: CancellationException) {
                     throw e
@@ -662,12 +667,20 @@ class AeroViewModel : ViewModel() {
             }
 
             try {
-                val reply = when (cfg.provider.lowercase(Locale.ROOT)) {
-                    "gemini" -> callGemini(cfg, fullPrompt, imageBase64)
-                    else -> callOpenAiCompatible(cfg, fullPrompt, imageBase64)
+                when (cfg.provider.lowercase(Locale.ROOT)) {
+                    "gemini" -> callGeminiStream(cfg, fullPrompt, imageBase64) { partial ->
+                        updateAssistantText(activeId, assistantMsgId, partial)
+                    }
+                    else -> callOpenAiStream(cfg, fullPrompt, imageBase64) { partial ->
+                        updateAssistantText(activeId, assistantMsgId, partial)
+                    }
                 }
                 ensureActive()
-                streamSimulated(context, activeId, assistantMsgId, reply)
+                val finalText = _uiState.value.sessions
+                    .firstOrNull { it.id == activeId }
+                    ?.messages?.firstOrNull { it.id == assistantMsgId }
+                    ?.text.orEmpty()
+                finishAssistantMessage(context, activeId, assistantMsgId, finalText, isError = false)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -677,7 +690,7 @@ class AeroViewModel : ViewModel() {
         }
     }
 
-    private suspend fun streamSimulated(
+    private suspend fun streamLocal(
         context: Context,
         sessionId: String,
         messageId: String,
@@ -744,7 +757,10 @@ class AeroViewModel : ViewModel() {
         }
     }
 
-    private suspend fun executeCall(request: Request): String = suspendCancellableCoroutine { cont ->
+    private suspend fun executeStream(
+        request: Request,
+        onPartial: (String) -> Unit,
+    ): String = suspendCancellableCoroutine { cont ->
         val call: Call = client.newCall(request)
         cont.invokeOnCancellation { runCatching { call.cancel() } }
         call.enqueue(object : Callback {
@@ -754,20 +770,85 @@ class AeroViewModel : ViewModel() {
 
             override fun onResponse(call: Call, response: Response) {
                 response.use { resp ->
-                    val raw = runCatching { resp.body?.string().orEmpty() }.getOrDefault("")
                     if (!resp.isSuccessful) {
+                        val raw = runCatching { resp.body?.string().orEmpty() }.getOrDefault("")
                         if (cont.isActive) cont.resumeWithException(IOException("HTTP ${resp.code}: $raw"))
-                    } else {
-                        if (cont.isActive) cont.resume(raw)
+                        return@use
                     }
+                    val body = resp.body ?: run {
+                        if (cont.isActive) cont.resumeWithException(IOException("Empty response body"))
+                        null
+                    }
+                    if (body == null) return@use
+                    val fullText = StringBuilder()
+                    try {
+                        val reader: BufferedReader = body.source().inputStream().bufferedReader()
+                        var line: String?
+                        while (true) {
+                            if (cont.isCancelled) {
+                                call.cancel()
+                                break
+                            }
+                            line = reader.readLine() ?: break
+                            if (line.isBlank()) continue
+                            if (!line.startsWith("data:")) continue
+                            val payload = line.removePrefix("data:").trim()
+                            if (payload == "[DONE]") break
+                            val delta = extractDeltaText(payload)
+                            if (!delta.isNullOrEmpty()) {
+                                fullText.append(delta)
+                                onPartial(fullText.toString())
+                            }
+                        }
+                    } catch (e: IOException) {
+                        if (cont.isActive) cont.resumeWithException(e)
+                        return@use
+                    }
+                    if (cont.isActive) cont.resume(fullText.toString())
                 }
             }
         })
     }
 
-    private suspend fun callGemini(cfg: ApiConfig, prompt: String, imageBase64: String?): String {
+    private fun extractDeltaText(payload: String): String? {
+        return try {
+            val json = JSONObject(payload)
+            // OpenAI-compatible
+            json.optJSONArray("choices")
+                ?.optJSONObject(0)
+                ?.optJSONObject("delta")
+                ?.optString("content")
+                ?.takeIf { it.isNotEmpty() }
+                ?: json.optJSONArray("choices")
+                    ?.optJSONObject(0)
+                    ?.optJSONObject("message")
+                    ?.optString("content")
+                    ?.takeIf { it.isNotEmpty() }
+            // Gemini SSE
+                ?: json.optJSONArray("candidates")
+                    ?.optJSONObject(0)
+                    ?.optJSONObject("content")
+                    ?.optJSONArray("parts")
+                    ?.let { parts ->
+                        buildString {
+                            for (i in 0 until parts.length()) {
+                                append(parts.optJSONObject(i)?.optString("text").orEmpty())
+                            }
+                        }.takeIf { it.isNotEmpty() }
+                    }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private suspend fun callGeminiStream(
+        cfg: ApiConfig,
+        prompt: String,
+        imageBase64: String?,
+        onPartial: (String) -> Unit,
+    ): String {
         val base = cfg.baseUrl.trimEnd('/')
-        val url = "$base/v1beta/models/${cfg.modelName.trim()}:generateContent?key=${cfg.apiKey.trim()}"
+        val url = "$base/v1beta/models/${cfg.modelName.trim()}:streamGenerateContent?alt=sse&key=${cfg.apiKey.trim()}"
         val parts = JSONArray().apply {
             put(JSONObject().put("text", prompt))
             if (!imageBase64.isNullOrBlank()) {
@@ -786,19 +867,15 @@ class AeroViewModel : ViewModel() {
             .url(url)
             .post(bodyJson.toString().toRequestBodyJson())
             .build()
-        val raw = executeCall(req)
-        val json = JSONObject(raw)
-        val candidates = json.optJSONArray("candidates") ?: return raw
-        val content = candidates.optJSONObject(0)?.optJSONObject("content") ?: return raw
-        val resParts = content.optJSONArray("parts") ?: return raw
-        return buildString {
-            for (i in 0 until resParts.length()) {
-                append(resParts.optJSONObject(i)?.optString("text").orEmpty())
-            }
-        }.ifBlank { raw }
+        return executeStream(req, onPartial)
     }
 
-    private suspend fun callOpenAiCompatible(cfg: ApiConfig, prompt: String, imageBase64: String?): String {
+    private suspend fun callOpenAiStream(
+        cfg: ApiConfig,
+        prompt: String,
+        imageBase64: String?,
+        onPartial: (String) -> Unit,
+    ): String {
         val base = cfg.baseUrl.trimEnd('/')
         val url = if (base.endsWith("/chat/completions")) base else "$base/chat/completions"
         val userContent: Any = if (!imageBase64.isNullOrBlank()) {
@@ -816,20 +893,14 @@ class AeroViewModel : ViewModel() {
         }
         val bodyJson = JSONObject()
             .put("model", cfg.modelName.trim())
+            .put("stream", true)
             .put("messages", JSONArray().put(JSONObject().put("role", "user").put("content", userContent)))
         val req = Request.Builder()
             .url(url)
             .addHeader("Authorization", "Bearer ${cfg.apiKey.trim()}")
             .post(bodyJson.toString().toRequestBodyJson())
             .build()
-        val raw = executeCall(req)
-        val json = JSONObject(raw)
-        return json.optJSONArray("choices")
-            ?.optJSONObject(0)
-            ?.optJSONObject("message")
-            ?.optString("content")
-            .orEmpty()
-            .ifBlank { raw }
+        return executeStream(req, onPartial)
     }
 
     private fun String.toRequestBodyJson() =
@@ -1013,7 +1084,7 @@ fun AeroAppRoot(vm: AeroViewModel = viewModel()) {
     val pdfPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         uri?.let {
             val name = queryFileName(context, it) ?: "document.pdf"
-            val text = readTextPreview(context, it)
+            val text = readPdfOrText(context, it)
             pendingAttachmentName = name
             pendingAttachmentType = "pdf"
             pendingPdfText = text
@@ -1021,7 +1092,7 @@ fun AeroAppRoot(vm: AeroViewModel = viewModel()) {
             if (text.isBlank()) {
                 Toast.makeText(
                     context,
-                    "PDF content could not be extracted. Only plain text files are supported.",
+                    "Could not extract text from this file.",
                     Toast.LENGTH_LONG
                 ).show()
             }
@@ -2380,27 +2451,85 @@ private fun uriToBase64Jpeg(context: Context, uri: Uri): String? {
     }.getOrNull()
 }
 
-private fun readTextPreview(context: Context, uri: Uri): String {
+/**
+ * Extracts readable text from a PDF (using PdfRenderer's text API on API 35+)
+ * or falls back to UTF-8 plain text for .txt files.
+ */
+private fun readPdfOrText(context: Context, uri: Uri): String {
     return runCatching {
         val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return@runCatching ""
-        if (bytes.size >= 4 &&
+        val isPdf = bytes.size >= 4 &&
             bytes[0] == '%'.code.toByte() &&
             bytes[1] == 'P'.code.toByte() &&
             bytes[2] == 'D'.code.toByte() &&
             bytes[3] == 'F'.code.toByte()
-        ) {
-            return@runCatching ""
+
+        if (isPdf) {
+            // PdfRenderer text extraction is available on API 35+ (getTextContents)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+                val pdfText = extractPdfTextApi35(context, uri)
+                if (pdfText.isNotBlank()) return@runCatching pdfText.take(12000)
+            }
+            // Fallback: try to pull uncompressed text streams from PDF
+            val fallback = extractPdfTextFallback(bytes)
+            return@runCatching fallback.take(12000)
         }
+
+        // Not a PDF: try UTF-8 text
         val head = bytes.take(1024)
         val looksBinary = head.any { b ->
             val c = b.toInt()
             c == 0 || (c in 1..8)
         }
-        if (looksBinary) {
-            ""
-        } else {
-            String(bytes, Charsets.UTF_8).take(4000)
+        if (looksBinary) "" else String(bytes, Charsets.UTF_8).take(8000)
+    }.getOrDefault("")
+}
+
+@RequiresApi(Build.VERSION_CODES.VANILLA_ICE_CREAM)
+private fun extractPdfTextApi35(context: Context, uri: Uri): String {
+    return runCatching {
+        val pfd: ParcelFileDescriptor = context.contentResolver.openFileDescriptor(uri, "r")
+            ?: return@runCatching ""
+        pfd.use { descriptor ->
+            PdfRenderer(descriptor).use { renderer ->
+                val sb = StringBuilder()
+                val pageCount = minOf(renderer.pageCount, 20)
+                for (i in 0 until pageCount) {
+                    renderer.openPage(i).use { page ->
+                        // getTextContents() exists on API 35+
+                        val text = page.textContents?.joinToString("\n").orEmpty()
+                        if (text.isNotBlank()) {
+                            sb.append(text).append("\n\n")
+                        }
+                    }
+                }
+                sb.toString().trim()
+            }
         }
+    }.getOrDefault("")
+}
+
+/**
+ * Very small fallback for PDFs: pulls human-readable ASCII text from
+ * uncompressed content streams (works for simple, text-only PDFs).
+ */
+private fun extractPdfTextFallback(bytes: ByteArray): String {
+    return runCatching {
+        val sb = StringBuilder()
+        val raw = String(bytes, Charsets.ISO_8859_1)
+        // Capture text inside parentheses "(...)" from PDF text operators (Tj/TJ)
+        val regex = Regex("""\(([^()\\]{2,})\)""")
+        regex.findAll(raw).forEach { match ->
+            val piece = match.groupValues[1]
+                .replace("\\(", "(")
+                .replace("\\)", ")")
+                .replace("\\\\", "\\")
+            if (piece.any { it.isLetterOrDigit() }) {
+                sb.append(piece).append(" ")
+            }
+            if (sb.length > 6000) return@runCatching sb.toString()
+        }
+        sb.toString().trim()
     }.getOrDefault("")
 }
 
