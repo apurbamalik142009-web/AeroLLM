@@ -1,6 +1,7 @@
 package vtsen.hashnode.dev.newemptycomposeapp
 
 import android.Manifest
+import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -8,21 +9,20 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import android.graphics.pdf.PdfRenderer
 import android.net.Uri
 import android.os.Bundle
-import android.os.ParcelFileDescriptor
 import android.speech.RecognizerIntent
 import android.speech.tts.TextToSpeech
 import android.util.Base64
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
@@ -30,28 +30,27 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.*
-import androidx.compose.material.icons.rounded.ArrowUpward
-import androidx.compose.material.icons.rounded.GraphicEq
-import androidx.compose.material.icons.rounded.Mic
-import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.*
+import androidx.compose.material.icons.outlined.PushPin
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.scale
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
@@ -59,20 +58,24 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
-import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.google.mediapipe.tasks.genai.llminference.LlmInference
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -82,503 +85,608 @@ import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.File
-import java.io.FileOutputStream
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
+import java.util.UUID
 import java.util.concurrent.TimeUnit
 
-enum class InferenceMode { ONLINE_BYOK, OFFLINE_BYOM }
-
-data class AttachmentPayload(
-    val label: String,
-    val isImage: Boolean = false,
-    val base64Jpeg: String? = null,
-    val extractedText: String? = null,
-    val previewBitmap: Bitmap? = null
+data class ChatMessage(
+    val id: String = UUID.randomUUID().toString(),
+    val role: String, // "user" | "assistant"
+    val text: String,
+    val timestamp: Long = System.currentTimeMillis(),
+    val attachmentName: String? = null,
+    val attachmentType: String? = null, // "image" | "pdf" | "camera"
+    val imageBase64: String? = null,
 )
 
-data class ChatMessage(
-    val id: Long = System.currentTimeMillis() + (0..9999).random(),
-    val role: String, // "user" | "assistant"
-    val content: String,
-    val attachmentLabel: String? = null,
-    val isStreaming: Boolean = false
+data class ChatSession(
+    val id: String = UUID.randomUUID().toString(),
+    val title: String,
+    val messages: List<ChatMessage> = emptyList(),
+    val isPinned: Boolean = false,
+    val notebook: String? = null,
+    val updatedAt: Long = System.currentTimeMillis(),
+)
+
+data class ApiConfig(
+    val provider: String = "Gemini",
+    val apiKey: String = "",
+    val modelName: String = "gemini-2.5-flash",
+    val baseUrl: String = "https://generativelanguage.googleapis.com",
 )
 
 data class AeroUiState(
-    val mode: InferenceMode = InferenceMode.ONLINE_BYOK,
-    val provider: String = "gemini", // gemini | groq | openrouter | custom
-    val apiKey: String = "",
-    val baseUrl: String = "https://generativelanguage.googleapis.com/v1beta",
-    val modelName: String = "gemini-2.5-flash",
-    val offlineModelName: String = "",
-    val offlineStatus: String = "No offline model loaded",
-    val isOfflineReady: Boolean = false,
-    val messages: List<ChatMessage> = emptyList(),
+    val mode: String = "ONLINE", // "ONLINE" | "OFFLINE"
+    val apiConfig: ApiConfig = ApiConfig(),
+    val offlineModelPath: String? = null,
+    val offlineModelName: String? = null,
+    val sessions: List<ChatSession> = emptyList(),
+    val activeSessionId: String = "",
     val isGenerating: Boolean = false,
-    val voiceReplyEnabled: Boolean = true,
-    val isSpeaking: Boolean = false,
-    val attachment: AttachmentPayload? = null,
-    val error: String? = null
+    val ttsEnabled: Boolean = false,
+    val searchQuery: String = "",
+    val notebooks: List<String> = listOf("General", "Book"),
+    val activeNotebookFilter: String? = null,
+    val showApiSettingsDialog: Boolean = false,
+    val showHistorySettingsSheet: Boolean = false,
+    val showDrawer: Boolean = false,
+    val selectedDrawerTab: String = "Chats", // "Chats" | "Images" | "Library"
+    val editingMessageId: String? = null,
+    val errorBanner: String? = null,
+    val streamTick: Int = 0,
 )
 
-class AeroViewModel(private val appContext: Context) : ViewModel() {
-    private val prefs = appContext.getSharedPreferences("aerollm_prefs_v2", Context.MODE_PRIVATE)
-    private val chatFile = File(appContext.filesDir, "chat_history.json")
-    private val offlineFile = File(appContext.filesDir, "offline_model.bin")
-
-    private val httpClient = OkHttpClient.Builder()
-        .connectTimeout(35, TimeUnit.SECONDS)
-        .readTimeout(120, TimeUnit.SECONDS)
-        .build()
-
-    private var offlineLlm: LlmInference? = null
-    private var tts: TextToSpeech? = null
-    private var ttsReady = false
-
-    private val _uiState = MutableStateFlow(loadInitialState())
+class AeroViewModel : ViewModel() {
+    private val prefsName = "aero_llm_prefs_v2"
+    private val _uiState = MutableStateFlow(AeroUiState())
     val uiState: StateFlow<AeroUiState> = _uiState.asStateFlow()
 
-    init {
-        initTts()
-        if (_uiState.value.isOfflineReady && offlineLlm == null) {
-            viewModelScope.launch(Dispatchers.IO) {
-                tryInitOfflineEngine()
+    private val client = OkHttpClient.Builder()
+        .connectTimeout(45, TimeUnit.SECONDS)
+        .readTimeout(120, TimeUnit.SECONDS)
+        .writeTimeout(60, TimeUnit.SECONDS)
+        .build()
+
+    private var offlineEngine: LlmInference? = null
+    private var currentJob: Job? = null
+    private var tts: TextToSpeech? = null
+
+    fun initApp(context: Context) {
+        if (tts == null) {
+            tts = TextToSpeech(context.applicationContext) { status ->
+                if (status == TextToSpeech.SUCCESS) {
+                    tts?.language = Locale.US
+                }
             }
         }
-    }
+        if (_uiState.value.sessions.isNotEmpty()) return
 
-    private fun initTts() {
-        tts = TextToSpeech(appContext) { status ->
-            ttsReady = status == TextToSpeech.SUCCESS
-            if (ttsReady) {
-                tts?.language = Locale.getDefault()
-            }
-        }
-    }
-
-    fun speak(text: String) {
-        if (!_uiState.value.voiceReplyEnabled || !ttsReady || text.isBlank()) return
-        val clean = text.take(1500)
-        _uiState.update { it.copy(isSpeaking = true) }
-        tts?.speak(clean, TextToSpeech.QUEUE_FLUSH, null, "aero_tts")
-    }
-
-    fun stopSpeaking() {
-        tts?.stop()
-        _uiState.update { it.copy(isSpeaking = false) }
-    }
-
-    fun toggleVoiceReply() {
-        val next = !_uiState.value.voiceReplyEnabled
-        if (!next) stopSpeaking()
-        prefs.edit().putBoolean("voice_reply", next).commit()
-        _uiState.update { it.copy(voiceReplyEnabled = next) }
-    }
-
-    private fun loadInitialState(): AeroUiState {
-        val modeStr = prefs.getString("mode", InferenceMode.ONLINE_BYOK.name) ?: InferenceMode.ONLINE_BYOK.name
-        val mode = runCatching { InferenceMode.valueOf(modeStr) }.getOrDefault(InferenceMode.ONLINE_BYOK)
-        val savedModel = prefs.getString("offline_model_name", "") ?: ""
-        val ready = savedModel.isNotBlank() && offlineFile.exists() && offlineFile.length() > 1024L
-        val restoredMessages = loadChatHistory()
-
-        return AeroUiState(
-            mode = mode,
-            provider = prefs.getString("provider", "gemini") ?: "gemini",
-            apiKey = prefs.getString("api_key", "") ?: "",
-            baseUrl = prefs.getString("base_url", "https://generativelanguage.googleapis.com/v1beta")
-                ?: "https://generativelanguage.googleapis.com/v1beta",
-            modelName = prefs.getString("model_name", "gemini-2.5-flash") ?: "gemini-2.5-flash",
-            offlineModelName = savedModel,
-            offlineStatus = if (ready) "Loaded: $savedModel" else "No offline model loaded",
-            isOfflineReady = ready,
-            messages = restoredMessages,
-            voiceReplyEnabled = prefs.getBoolean("voice_reply", true)
+        val prefs = context.getSharedPreferences(prefsName, Context.MODE_PRIVATE)
+        val config = ApiConfig(
+            provider = prefs.getString("provider", "Gemini") ?: "Gemini",
+            apiKey = prefs.getString("apiKey", "") ?: "",
+            modelName = prefs.getString("modelName", "gemini-2.5-flash") ?: "gemini-2.5-flash",
+            baseUrl = prefs.getString("baseUrl", "https://generativelanguage.googleapis.com")
+                ?: "https://generativelanguage.googleapis.com",
         )
-    }
+        val mode = prefs.getString("mode", "ONLINE") ?: "ONLINE"
+        val offlinePath = prefs.getString("offlinePath", null)
+        val offlineName = prefs.getString("offlineName", null)
+        val sessionsJson = prefs.getString("sessions_json", null)
+        val loadedSessions = parseSessions(sessionsJson)
+        val initialSessions = if (loadedSessions.isEmpty()) {
+            listOf(ChatSession(title = "New chat"))
+        } else {
+            loadedSessions
+        }
+        val activeId = prefs.getString("active_session_id", null)
+            ?.takeIf { id -> initialSessions.any { it.id == id } }
+            ?: initialSessions.first().id
 
-    private fun loadChatHistory(): List<ChatMessage> {
-        if (!chatFile.exists()) return emptyList()
-        return runCatching {
-            val arr = JSONArray(chatFile.readText())
-            buildList {
-                for (i in 0 until arr.length()) {
-                    val o = arr.optJSONObject(i) ?: continue
-                    add(
-                        ChatMessage(
-                            id = o.optLong("id", i.toLong()),
-                            role = o.optString("role", "user"),
-                            content = o.optString("content", ""),
-                            attachmentLabel = o.optString("attachment", null),
-                            isStreaming = false
-                        )
-                    )
-                }
-            }
-        }.getOrDefault(emptyList())
-    }
-
-    private fun persistChatHistory(list: List<ChatMessage>) {
-        viewModelScope.launch(Dispatchers.IO) {
-            runCatching {
-                val arr = JSONArray()
-                list.takeLast(120).forEach { m ->
-                    if (!m.isStreaming) {
-                        arr.put(
-                            JSONObject().apply {
-                                put("id", m.id)
-                                put("role", m.role)
-                                put("content", m.content)
-                                if (m.attachmentLabel != null) put("attachment", m.attachmentLabel)
-                            }
-                        )
-                    }
-                }
-                chatFile.writeText(arr.toString())
-            }
+        _uiState.value = AeroUiState(
+            mode = mode,
+            apiConfig = config,
+            offlineModelPath = offlinePath,
+            offlineModelName = offlineName,
+            sessions = initialSessions,
+            activeSessionId = activeId,
+        )
+        if (!offlinePath.isNullOrBlank()) {
+            loadOfflineModel(context, Uri.parse(offlinePath), offlineName ?: "Model", silent = true)
         }
     }
 
-    fun setMode(mode: InferenceMode) {
-        prefs.edit().putString("mode", mode.name).commit()
-        _uiState.update { it.copy(mode = mode, error = null) }
+    private fun persist(context: Context) {
+        val st = _uiState.value
+        val prefs = context.getSharedPreferences(prefsName, Context.MODE_PRIVATE)
+        prefs.edit()
+            .putString("mode", st.mode)
+            .putString("provider", st.apiConfig.provider)
+            .putString("apiKey", st.apiConfig.apiKey)
+            .putString("modelName", st.apiConfig.modelName)
+            .putString("baseUrl", st.apiConfig.baseUrl)
+            .putString("offlinePath", st.offlineModelPath)
+            .putString("offlineName", st.offlineModelName)
+            .putString("active_session_id", st.activeSessionId)
+            .putString("sessions_json", serializeSessions(st.sessions))
+            .apply()
     }
 
-    fun saveApiSettings(provider: String, apiKey: String, baseUrl: String, modelName: String) {
-        val cleanUrl = baseUrl.trim().trimEnd('/')
-        val cleanKey = apiKey.trim()
-        val cleanModel = modelName.trim().ifBlank { "gemini-2.5-flash" }
-        prefs.edit()
-            .putString("provider", provider)
-            .putString("api_key", cleanKey)
-            .putString("base_url", cleanUrl)
-            .putString("model_name", cleanModel)
-            .commit()
+    fun setMode(context: Context, mode: String) {
+        _uiState.update { it.copy(mode = mode, errorBanner = null) }
+        persist(context)
+    }
 
+    fun toggleTts() {
+        _uiState.update {
+            val next = !it.ttsEnabled
+            if (!next) tts?.stop()
+            it.copy(ttsEnabled = next)
+        }
+    }
+
+    fun openApiSettings(open: Boolean) {
+        _uiState.update { it.copy(showApiSettingsDialog = open) }
+    }
+
+    fun openHistorySettings(open: Boolean) {
+        _uiState.update { it.copy(showHistorySettingsSheet = open) }
+    }
+
+    fun openDrawer(open: Boolean) {
+        _uiState.update { it.copy(showDrawer = open) }
+    }
+
+    fun setDrawerTab(tab: String) {
+        _uiState.update { it.copy(selectedDrawerTab = tab) }
+    }
+
+    fun setSearchQuery(q: String) {
+        _uiState.update { it.copy(searchQuery = q) }
+    }
+
+    fun addNotebook(context: Context, name: String) {
+        val clean = name.trim()
+        if (clean.isEmpty()) return
+        _uiState.update {
+            if (it.notebooks.contains(clean)) it else it.copy(notebooks = it.notebooks + clean)
+        }
+        persist(context)
+    }
+
+    fun setNotebookFilter(nb: String?) {
+        _uiState.update { it.copy(activeNotebookFilter = nb) }
+    }
+
+    fun saveApiConfig(context: Context, config: ApiConfig) {
         _uiState.update {
             it.copy(
-                provider = provider,
-                apiKey = cleanKey,
-                baseUrl = cleanUrl,
-                modelName = cleanModel,
-                error = null
+                apiConfig = config,
+                showApiSettingsDialog = false,
+                errorBanner = null,
             )
         }
+        persist(context)
     }
 
-    fun clearChat() {
-        stopSpeaking()
-        _uiState.update { it.copy(messages = emptyList(), attachment = null, error = null) }
-        persistChatHistory(emptyList())
+    fun createNewChat(context: Context, notebook: String? = null) {
+        currentJob?.cancel()
+        val newSession = ChatSession(title = "New chat", notebook = notebook)
+        _uiState.update {
+            it.copy(
+                sessions = listOf(newSession) + it.sessions,
+                activeSessionId = newSession.id,
+                isGenerating = false,
+                editingMessageId = null,
+                errorBanner = null,
+                showDrawer = false,
+            )
+        }
+        persist(context)
     }
 
-    fun clearAttachment() {
-        _uiState.update { it.copy(attachment = null) }
+    fun selectSession(context: Context, sessionId: String) {
+        currentJob?.cancel()
+        _uiState.update {
+            it.copy(
+                activeSessionId = sessionId,
+                isGenerating = false,
+                editingMessageId = null,
+                errorBanner = null,
+                showDrawer = false,
+                showHistorySettingsSheet = false,
+            )
+        }
+        persist(context)
     }
 
-    fun attachImage(uri: Uri, displayName: String) {
+    fun togglePinSession(context: Context, sessionId: String) {
+        _uiState.update { st ->
+            val updated = st.sessions.map {
+                if (it.id == sessionId) it.copy(isPinned = !it.isPinned) else it
+            }
+            st.copy(sessions = updated)
+        }
+        persist(context)
+    }
+
+    fun deleteSession(context: Context, sessionId: String) {
+        _uiState.update { st ->
+            val remaining = st.sessions.filterNot { it.id == sessionId }
+            val safeSessions = if (remaining.isEmpty()) listOf(ChatSession(title = "New chat")) else remaining
+            val nextActive = if (st.activeSessionId == sessionId) safeSessions.first().id else st.activeSessionId
+            st.copy(sessions = safeSessions, activeSessionId = nextActive)
+        }
+        persist(context)
+    }
+
+    fun clearAllHistory(context: Context) {
+        val fresh = ChatSession(title = "New chat")
+        _uiState.update {
+            it.copy(
+                sessions = listOf(fresh),
+                activeSessionId = fresh.id,
+                errorBanner = null,
+            )
+        }
+        persist(context)
+    }
+
+    fun startEditMessage(messageId: String) {
+        _uiState.update { it.copy(editingMessageId = messageId) }
+    }
+
+    fun cancelEditMessage() {
+        _uiState.update { it.copy(editingMessageId = null) }
+    }
+
+    fun loadOfflineModel(context: Context, uri: Uri, displayName: String, silent: Boolean = false) {
         viewModelScope.launch(Dispatchers.IO) {
-            runCatching {
-                val bytes = appContext.contentResolver.openInputStream(uri)?.use { it.readBytes() }
-                    ?: error("Unable to read image")
-                val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-                    ?: error("Invalid image file")
-                val scaled = scaleBitmap(bitmap, 1024)
-                val out = ByteArrayOutputStream()
-                scaled.compress(Bitmap.CompressFormat.JPEG, 82, out)
-                val b64 = Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
-                AttachmentPayload(
-                    label = displayName.ifBlank { "Image" },
-                    isImage = true,
-                    base64Jpeg = b64,
-                    previewBitmap = scaled
-                )
-            }.onSuccess { payload ->
-                _uiState.update { it.copy(attachment = payload, error = null) }
-            }.onFailure { e ->
-                _uiState.update { it.copy(error = "Image error: ${e.message}") }
-            }
-        }
-    }
-
-    fun attachPdf(uri: Uri, displayName: String) {
-        viewModelScope.launch(Dispatchers.IO) {
-            runCatching {
-                val pfd: ParcelFileDescriptor = appContext.contentResolver.openFileDescriptor(uri, "r")
-                    ?: error("Unable to open PDF")
-                pfd.use { fd ->
-                    val renderer = PdfRenderer(fd)
-                    val pageCount = renderer.pageCount
-                    val previews = mutableListOf<String>()
-                    var firstBitmap: Bitmap? = null
-                    val maxPages = minOf(pageCount, 3)
-                    for (i in 0 until maxPages) {
-                        val page = renderer.openPage(i)
-                        val bmp = Bitmap.createBitmap(720, 1020, Bitmap.Config.ARGB_8888)
-                        bmp.eraseColor(android.graphics.Color.WHITE)
-                        page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-                        page.close()
-                        if (i == 0) firstBitmap = bmp
-                        val baos = ByteArrayOutputStream()
-                        bmp.compress(Bitmap.CompressFormat.JPEG, 70, baos)
-                        previews.add(Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP))
-                    }
-                    renderer.close()
-                    AttachmentPayload(
-                        label = "${displayName.ifBlank { "Document.pdf" }} ($pageCount pages)",
-                        isImage = false,
-                        base64Jpeg = previews.firstOrNull(),
-                        extractedText = "PDF attached: $displayName, total pages: $pageCount. Rendered first $maxPages pages for visual inspection.",
-                        previewBitmap = firstBitmap
-                    )
-                }
-            }.onSuccess { payload ->
-                _uiState.update { it.copy(attachment = payload, error = null) }
-            }.onFailure { e ->
-                _uiState.update { it.copy(error = "PDF error: ${e.message}") }
-            }
-        }
-    }
-
-    private fun scaleBitmap(src: Bitmap, maxDim: Int): Bitmap {
-        val w = src.width
-        val h = src.height
-        if (w <= maxDim && h <= maxDim) return src
-        val ratio = minOf(maxDim.toFloat() / w, maxDim.toFloat() / h)
-        return Bitmap.createScaledBitmap(src, (w * ratio).toInt().coerceAtLeast(1), (h * ratio).toInt().coerceAtLeast(1), true)
-    }
-
-    fun loadOfflineModel(uri: Uri, displayName: String) {
-        val lower = displayName.lowercase()
-        if (lower.endsWith(".gguf")) {
-            _uiState.update {
-                it.copy(
-                    offlineStatus = "MediaPipe does not support .gguf directly. Use .task or .bin",
-                    isOfflineReady = false
-                )
-            }
-            return
-        }
-
-        viewModelScope.launch {
-            _uiState.update { it.copy(offlineStatus = "Copying $displayName...", isOfflineReady = false) }
             try {
-                withContext(Dispatchers.IO) {
-                    val tempFile = File(appContext.filesDir, "offline_model.tmp")
-                    appContext.contentResolver.openInputStream(uri)?.use { input ->
-                        FileOutputStream(tempFile).use { output -> input.copyTo(output) }
-                    } ?: error("Unable to open selected file")
-
-                    if (tempFile.length() < 1024L) {
-                        tempFile.delete()
-                        error("Model file is empty or corrupted")
+                val localFile = File(context.filesDir, "models/$displayName")
+                localFile.parentFile?.mkdirs()
+                if (!localFile.exists() || localFile.length() == 0L) {
+                    context.contentResolver.openInputStream(uri)?.use { input ->
+                        localFile.outputStream().use { output -> input.copyTo(output) }
                     }
-                    if (offlineFile.exists()) offlineFile.delete()
-                    tempFile.renameTo(offlineFile)
-                    tryInitOfflineEngine()
                 }
-                prefs.edit().putString("offline_model_name", displayName).commit()
-                _uiState.update {
-                    it.copy(
-                        offlineModelName = displayName,
-                        offlineStatus = "Loaded: $displayName",
-                        isOfflineReady = true,
-                        error = null
-                    )
-                }
-            } catch (e: Exception) {
-                _uiState.update {
-                    it.copy(
-                        offlineStatus = "Load failed: ${e.message ?: "Unknown error"}",
-                        isOfflineReady = false
-                    )
-                }
-            }
-        }
-    }
-
-    private fun tryInitOfflineEngine() {
-        offlineLlm?.close()
-        offlineLlm = null
-        if (!offlineFile.exists() || offlineFile.length() < 1024L) {
-            error("Offline model file missing")
-        }
-        // Try GPU / LiteRT-compatible options first, then fallback to CPU
-        val backends = listOf(
-            LlmInference.Backend.GPU,
-            LlmInference.Backend.CPU
-        )
-        var lastError: Throwable? = null
-        for (backend in backends) {
-            try {
+                offlineEngine?.close()
                 val options = LlmInference.LlmInferenceOptions.builder()
-                    .setModelPath(offlineFile.absolutePath)
-                    .setPreferredBackend(backend)
+                    .setModelPath(localFile.absolutePath)
                     .setMaxTokens(1024)
                     .build()
-                offlineLlm = LlmInference.createFromOptions(appContext, options)
-                return
-            } catch (t: Throwable) {
-                lastError = t
-            }
-        }
-        error("Failed to initialize offline session (GPU/CPU): ${lastError?.message ?: "Incompatible model signature"}")
-    }
+                offlineEngine = LlmInference.createFromOptions(context.applicationContext, options)
 
-    fun sendMessage(prompt: String) {
-        val stateSnapshot = _uiState.value
-        val trimmed = prompt.trim()
-        val currentAttachment = stateSnapshot.attachment
-        if ((trimmed.isEmpty() && currentAttachment == null) || stateSnapshot.isGenerating) return
-
-        val effectivePrompt = if (trimmed.isNotEmpty()) trimmed else "Analyze this attachment."
-        val assistantId = System.currentTimeMillis() + 777
-
-        _uiState.update { state ->
-            state.copy(
-                messages = state.messages +
-                    ChatMessage(
-                        role = "user",
-                        content = effectivePrompt,
-                        attachmentLabel = currentAttachment?.label
-                    ) +
-                    ChatMessage(id = assistantId, role = "assistant", content = "", isStreaming = true),
-                attachment = null,
-                isGenerating = true,
-                error = null
-            )
-        }
-
-        viewModelScope.launch {
-            try {
-                val reply = when (stateSnapshot.mode) {
-                    InferenceMode.ONLINE_BYOK -> callOnlineApi(stateSnapshot, effectivePrompt, currentAttachment)
-                    InferenceMode.OFFLINE_BYOM -> {
-                        if (currentAttachment != null) {
-                            "Offline MediaPipe text mode does not support image/PDF attachments directly. Switch to Online BYOK (Gemini) for vision/PDF."
-                        } else {
-                            callOfflineModel(effectivePrompt)
-                        }
+                withContext(Dispatchers.Main) {
+                    _uiState.update {
+                        it.copy(
+                            offlineModelPath = localFile.absolutePath,
+                            offlineModelName = displayName,
+                            errorBanner = null,
+                        )
+                    }
+                    persist(context)
+                    if (!silent) {
+                        Toast.makeText(context, "Loaded: $displayName", Toast.LENGTH_SHORT).show()
                     }
                 }
-                updateAssistantMessage(assistantId, reply, isStreaming = false)
-                persistChatHistory(_uiState.value.messages)
-                speak(reply)
             } catch (e: Exception) {
-                val msg = "Error: ${e.message ?: "Request failed"}"
-                updateAssistantMessage(assistantId, msg, isStreaming = false)
-                persistChatHistory(_uiState.value.messages)
-                _uiState.update { it.copy(error = msg) }
-            } finally {
-                _uiState.update { it.copy(isGenerating = false) }
+                withContext(Dispatchers.Main) {
+                    _uiState.update {
+                        it.copy(
+                            offlineModelName = displayName,
+                            offlineModelPath = uri.toString(),
+                            errorBanner = if (silent) null else "Model load note: ${e.message ?: "Unsupported format for MediaPipe"}",
+                        )
+                    }
+                    persist(context)
+                }
             }
         }
     }
 
-    private fun updateAssistantMessage(id: Long, text: String, isStreaming: Boolean) {
-        _uiState.update { state ->
-            state.copy(
-                messages = state.messages.map {
-                    if (it.id == id) it.copy(content = text, isStreaming = isStreaming) else it
+    fun sendPrompt(
+        context: Context,
+        promptText: String,
+        attachmentName: String? = null,
+        attachmentType: String? = null,
+        imageBase64: String? = null,
+        pdfContext: String? = null,
+        replaceFromMessageId: String? = null,
+    ) {
+        val trimmed = promptText.trim()
+        if (trimmed.isEmpty() && attachmentName == null) return
+
+        currentJob?.cancel()
+        val stateSnapshot = _uiState.value
+        val activeId = stateSnapshot.activeSessionId.ifEmpty { stateSnapshot.sessions.first().id }
+
+        val userMsg = ChatMessage(
+            role = "user",
+            text = trimmed.ifEmpty { "Analyze attached $attachmentName" },
+            attachmentName = attachmentName,
+            attachmentType = attachmentType,
+            imageBase64 = imageBase64,
+        )
+        val assistantMsgId = UUID.randomUUID().toString()
+        val assistantPlaceholder = ChatMessage(id = assistantMsgId, role = "assistant", text = "")
+
+        _uiState.update { st ->
+            val updatedSessions = st.sessions.map { session ->
+                if (session.id != activeId) return@map session
+                val baseMsgs = if (replaceFromMessageId != null) {
+                    val idx = session.messages.indexOfFirst { it.id == replaceFromMessageId }
+                    if (idx >= 0) session.messages.take(idx) else session.messages
+                } else {
+                    session.messages
+                }
+                val newTitle = if (session.title == "New chat" && trimmed.isNotEmpty()) {
+                    trimmed.take(36)
+                } else {
+                    session.title
+                }
+                session.copy(
+                    title = newTitle,
+                    messages = baseMsgs + userMsg + assistantPlaceholder,
+                    updatedAt = System.currentTimeMillis(),
+                )
+            }
+            st.copy(
+                sessions = updatedSessions,
+                isGenerating = true,
+                editingMessageId = null,
+                errorBanner = null,
+            )
+        }
+
+        currentJob = viewModelScope.launch(Dispatchers.IO) {
+            val st = _uiState.value
+            val fullPrompt = if (!pdfContext.isNullOrBlank()) {
+                "$trimmed\n\n[Attached Document: $attachmentName]\n$pdfContext"
+            } else {
+                trimmed
+            }
+
+            if (st.mode == "OFFLINE") {
+                val engine = offlineEngine
+                if (engine == null) {
+                    val msg = "Offline BYOM: No compatible model loaded. Select a model file to run locally."
+                    finishAssistantMessage(context, activeId, assistantMsgId, msg, isError = true)
+                    return@launch
+                }
+                try {
+                    val response = engine.generateResponse(fullPrompt)
+                    streamSimulated(context, activeId, assistantMsgId, response)
+                } catch (e: Exception) {
+                    finishAssistantMessage(context, activeId, assistantMsgId, "Offline error: ${e.message}", isError = true)
+                }
+                return@launch
+            }
+
+            val cfg = st.apiConfig
+            if (cfg.apiKey.isBlank()) {
+                val msg = "Error: API Key is missing. Open Settings to add a key."
+                finishAssistantMessage(context, activeId, assistantMsgId, msg, isError = true)
+                return@launch
+            }
+
+            try {
+                val reply = when (cfg.provider.lowercase(Locale.ROOT)) {
+                    "gemini" -> callGemini(cfg, fullPrompt, imageBase64)
+                    else -> callOpenAiCompatible(cfg, fullPrompt, imageBase64)
+                }
+                streamSimulated(context, activeId, assistantMsgId, reply)
+            } catch (e: Exception) {
+                finishAssistantMessage(context, activeId, assistantMsgId, "Error: ${e.message ?: "Request failed"}", isError = true)
+            }
+        }
+    }
+
+    private suspend fun streamSimulated(
+        context: Context,
+        sessionId: String,
+        messageId: String,
+        fullText: String,
+    ) {
+        val chunkSize = 18
+        var index = 0
+        while (index < fullText.length) {
+            index = (index + chunkSize).coerceAtMost(fullText.length)
+            val partial = fullText.substring(0, index)
+            withContext(Dispatchers.Main) {
+                updateAssistantText(sessionId, messageId, partial)
+            }
+            kotlinx.coroutines.delay(14)
+        }
+        withContext(Dispatchers.Main) {
+            finishAssistantMessage(context, sessionId, messageId, fullText, isError = false)
+        }
+    }
+
+    private fun updateAssistantText(sessionId: String, messageId: String, text: String) {
+        _uiState.update { st ->
+            st.copy(
+                streamTick = st.streamTick + 1,
+                sessions = st.sessions.map { s ->
+                    if (s.id != sessionId) s else s.copy(
+                        messages = s.messages.map { m -> if (m.id == messageId) m.copy(text = text) else m }
+                    )
                 }
             )
         }
     }
 
-    private suspend fun callOnlineApi(
-        state: AeroUiState,
-        prompt: String,
-        attachment: AttachmentPayload?
-    ): String = withContext(Dispatchers.IO) {
-        if (state.apiKey.isBlank()) error("API Key is missing. Open Settings to add a key.")
+    private fun finishAssistantMessage(
+        context: Context,
+        sessionId: String,
+        messageId: String,
+        text: String,
+        isError: Boolean,
+    ) {
+        _uiState.update { st ->
+            st.copy(
+                isGenerating = false,
+                errorBanner = if (isError) text else null,
+                sessions = st.sessions.map { s ->
+                    if (s.id != sessionId) s else s.copy(
+                        updatedAt = System.currentTimeMillis(),
+                        messages = s.messages.map { m -> if (m.id == messageId) m.copy(text = text) else m }
+                    )
+                }
+            )
+        }
+        persist(context)
+        if (!isError && _uiState.value.ttsEnabled && text.isNotBlank()) {
+            tts?.speak(text.take(1500), TextToSpeech.QUEUE_FLUSH, null, "aero_tts")
+        }
+    }
 
-        return@withContext if (state.provider == "gemini") {
-            val url = "${state.baseUrl}/models/${state.modelName}:generateContent?key=${state.apiKey}"
-            val parts = JSONArray()
-            val textToSend = if (attachment != null && !attachment.isImage && attachment.extractedText != null) {
-                "${attachment.extractedText}\n\nUser question: $prompt"
-            } else {
-                prompt
-            }
-            parts.put(JSONObject().put("text", textToSend))
-            if (attachment?.base64Jpeg != null) {
-                parts.put(
+    private fun callGemini(cfg: ApiConfig, prompt: String, imageBase64: String?): String {
+        val base = cfg.baseUrl.trimEnd('/')
+        val url = "$base/v1beta/models/${cfg.modelName.trim()}:generateContent?key=${cfg.apiKey.trim()}"
+        val parts = JSONArray().apply {
+            put(JSONObject().put("text", prompt))
+            if (!imageBase64.isNullOrBlank()) {
+                put(
                     JSONObject().put(
                         "inline_data",
                         JSONObject()
                             .put("mime_type", "image/jpeg")
-                            .put("data", attachment.base64Jpeg)
+                            .put("data", imageBase64)
                     )
                 )
             }
-            val bodyJson = JSONObject().put("contents", JSONArray().put(JSONObject().put("parts", parts)))
-            val req = Request.Builder()
-                .url(url)
-                .post(bodyJson.toString().toRequestBody("application/json".toMediaType()))
-                .build()
-            httpClient.newCall(req).execute().use { res ->
-                val raw = res.body?.string().orEmpty()
-                if (!res.isSuccessful) error("Gemini HTTP ${res.code}: $raw")
-                val json = JSONObject(raw)
-                json.optJSONArray("candidates")
-                    ?.optJSONObject(0)
-                    ?.optJSONObject("content")
-                    ?.optJSONArray("parts")
-                    ?.optJSONObject(0)
-                    ?.optString("text")
-                    ?: raw
-            }
-        } else {
-            val endpoint = when (state.provider) {
-                "groq" -> "https://api.groq.com/openai/v1/chat/completions"
-                "openrouter" -> "https://openrouter.ai/api/v1/chat/completions"
-                else -> "${state.baseUrl}/chat/completions"
-            }
-            val contentText = if (attachment != null && !attachment.isImage && attachment.extractedText != null) {
-                "${attachment.extractedText}\n\n$prompt"
-            } else {
-                prompt
-            }
-            val bodyJson = JSONObject().apply {
-                put("model", state.modelName)
-                put("messages", JSONArray().put(JSONObject().put("role", "user").put("content", contentText)))
-            }
-            val req = Request.Builder()
-                .url(endpoint)
-                .addHeader("Authorization", "Bearer ${state.apiKey}")
-                .post(bodyJson.toString().toRequestBody("application/json".toMediaType()))
-                .build()
-            httpClient.newCall(req).execute().use { res ->
-                val raw = res.body?.string().orEmpty()
-                if (!res.isSuccessful) error("API HTTP ${res.code}: $raw")
-                val json = JSONObject(raw)
-                json.optJSONArray("choices")
-                    ?.optJSONObject(0)
-                    ?.optJSONObject("message")
-                    ?.optString("content")
-                    ?: raw
-            }
+        }
+        val bodyJson = JSONObject().put("contents", JSONArray().put(JSONObject().put("parts", parts)))
+        val req = Request.Builder()
+            .url(url)
+            .post(bodyJson.toString().toRequestBodyJson())
+            .build()
+        client.newCall(req).execute().use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) error("HTTP ${resp.code}: $raw")
+            val json = JSONObject(raw)
+            val candidates = json.optJSONArray("candidates") ?: return raw
+            val content = candidates.optJSONObject(0)?.optJSONObject("content") ?: return raw
+            val resParts = content.optJSONArray("parts") ?: return raw
+            return buildString {
+                for (i in 0 until resParts.length()) {
+                    append(resParts.optJSONObject(i)?.optString("text").orEmpty())
+                }
+            }.ifBlank { raw }
         }
     }
 
-    private suspend fun callOfflineModel(prompt: String): String = withContext(Dispatchers.IO) {
-        if (offlineLlm == null) {
-            tryInitOfflineEngine()
+    private fun callOpenAiCompatible(cfg: ApiConfig, prompt: String, imageBase64: String?): String {
+        val base = cfg.baseUrl.trimEnd('/')
+        val url = if (base.endsWith("/chat/completions")) base else "$base/chat/completions"
+        val userContent: Any = if (!imageBase64.isNullOrBlank()) {
+            JSONArray().apply {
+                put(JSONObject().put("type", "text").put("text", prompt))
+                put(
+                    JSONObject().put("type", "image_url").put(
+                        "image_url",
+                        JSONObject().put("url", "data:image/jpeg;base64,$imageBase64")
+                    )
+                )
+            }
+        } else {
+            prompt
         }
-        val instance = offlineLlm ?: error("Offline model not initialized.")
-        instance.generateResponse(prompt)
+        val bodyJson = JSONObject()
+            .put("model", cfg.modelName.trim())
+            .put("messages", JSONArray().put(JSONObject().put("role", "user").put("content", userContent)))
+        val req = Request.Builder()
+            .url(url)
+            .addHeader("Authorization", "Bearer ${cfg.apiKey.trim()}")
+            .post(bodyJson.toString().toRequestBodyJson())
+            .build()
+        client.newCall(req).execute().use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) error("HTTP ${resp.code}: $raw")
+            val json = JSONObject(raw)
+            return json.optJSONArray("choices")
+                ?.optJSONObject(0)
+                ?.optJSONObject("message")
+                ?.optString("content")
+                .orEmpty()
+                .ifBlank { raw }
+        }
+    }
+
+    private fun String.toRequestBodyJson() =
+        okhttp3.RequestBody.create("application/json; charset=utf-8".toMediaType(), this)
+
+    private fun serializeSessions(sessions: List<ChatSession>): String {
+        val arr = JSONArray()
+        sessions.forEach { s ->
+            val msgs = JSONArray()
+            s.messages.forEach { m ->
+                msgs.put(
+                    JSONObject()
+                        .put("id", m.id)
+                        .put("role", m.role)
+                        .put("text", m.text)
+                        .put("timestamp", m.timestamp)
+                        .put("attachmentName", m.attachmentName ?: JSONObject.NULL)
+                        .put("attachmentType", m.attachmentType ?: JSONObject.NULL)
+                )
+            }
+            arr.put(
+                JSONObject()
+                    .put("id", s.id)
+                    .put("title", s.title)
+                    .put("isPinned", s.isPinned)
+                    .put("notebook", s.notebook ?: JSONObject.NULL)
+                    .put("updatedAt", s.updatedAt)
+                    .put("messages", msgs)
+            )
+        }
+        return arr.toString()
+    }
+
+    private fun parseSessions(raw: String?): List<ChatSession> {
+        if (raw.isNullOrBlank()) return emptyList()
+        return try {
+            val arr = JSONArray(raw)
+            (0 until arr.length()).map { i ->
+                val obj = arr.getJSONObject(i)
+                val msgsArr = obj.optJSONArray("messages") ?: JSONArray()
+                val msgs = (0 until msgsArr.length()).map { j ->
+                    val m = msgsArr.getJSONObject(j)
+                    ChatMessage(
+                        id = m.optString("id", UUID.randomUUID().toString()),
+                        role = m.optString("role", "user"),
+                        text = m.optString("text", ""),
+                        timestamp = m.optLong("timestamp", System.currentTimeMillis()),
+                        attachmentName = m.optString("attachmentName").takeUnless { it == "null" || it.isBlank() },
+                        attachmentType = m.optString("attachmentType").takeUnless { it == "null" || it.isBlank() },
+                    )
+                }
+                ChatSession(
+                    id = obj.optString("id", UUID.randomUUID().toString()),
+                    title = obj.optString("title", "New chat"),
+                    isPinned = obj.optBoolean("isPinned", false),
+                    notebook = obj.optString("notebook").takeUnless { it == "null" || it.isBlank() },
+                    updatedAt = obj.optLong("updatedAt", System.currentTimeMillis()),
+                    messages = msgs,
+                )
+            }
+        } catch (_: Exception) {
+            emptyList()
+        }
     }
 
     override fun onCleared() {
-        offlineLlm?.close()
-        tts?.stop()
-        tts?.shutdown()
         super.onCleared()
+        tts?.shutdown()
+        offlineEngine?.close()
     }
 }
 
@@ -586,516 +694,457 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContent {
-            val whiteScheme = lightColorScheme(
-                primary = Color(0xFF111111),
-                onPrimary = Color.White,
-                primaryContainer = Color(0xFFEAF1FF),
-                onPrimaryContainer = Color(0xFF0E2346),
-                background = Color.White,
-                onBackground = Color(0xFF111111),
-                surface = Color.White,
-                onSurface = Color(0xFF111111),
-                surfaceVariant = Color(0xFFF5F6F8),
-                onSurfaceVariant = Color(0xFF4A4E57),
-                outline = Color(0xFFE2E6EE)
-            )
-            MaterialTheme(colorScheme = whiteScheme) {
-                val context = LocalContext.current
-                val vm: AeroViewModel = viewModel(
-                    factory = object : androidx.lifecycle.ViewModelProvider.Factory {
-                        @Suppress("UNCHECKED_CAST")
-                        override fun <T : ViewModel> create(modelClass: Class<T>): T {
-                            return AeroViewModel(context.applicationContext) as T
-                        }
-                    }
+            MaterialTheme(
+                colorScheme = lightColorScheme(
+                    primary = Color(0xFF1D6BFF),
+                    surface = Color(0xFFFFFFFF),
+                    background = Color(0xFFF9FAFC),
                 )
-                AeroWhiteScreen(vm = vm)
+            ) {
+                AeroAppRoot()
             }
         }
-    }
-}
-
-@Composable
-fun LiquidGlassButton(
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-    enabled: Boolean = true,
-    accent: Boolean = false,
-    content: @Composable RowScope.() -> Unit
-) {
-    val interaction = remember { MutableInteractionSource() }
-    val pressed by interaction.collectIsPressedAsState()
-    val scale by animateFloatAsState(if (pressed) 0.95f else 1f, label = "liquidScale")
-
-    val bgBrush = if (accent) {
-        Brush.verticalGradient(listOf(Color(0xFF2B7BFF), Color(0xFF145CE6)))
-    } else {
-        Brush.verticalGradient(listOf(Color(0xCCFFFFFF), Color(0x99F1F4F9)))
-    }
-    val borderColor = if (accent) Color(0x66FFFFFF) else Color(0xB3FFFFFF)
-
-    Box(
-        modifier = modifier
-            .scale(scale)
-            .shadow(if (pressed) 2.dp else 8.dp, RoundedCornerShape(999.dp), ambientColor = Color(0x22000000))
-            .clip(RoundedCornerShape(999.dp))
-            .background(bgBrush)
-            .border(BorderStroke(1.dp, borderColor), RoundedCornerShape(999.dp))
-            .clickable(enabled = enabled, interactionSource = interaction, indication = null, onClick = onClick)
-            .padding(horizontal = 14.dp, vertical = 9.dp),
-        contentAlignment = Alignment.Center
-    ) {
-        CompositionLocalProvider(
-            LocalContentColor provides if (accent) Color.White else Color(0xFF141619)
-        ) {
-            Row(verticalAlignment = Alignment.CenterVertically, content = content)
-        }
-    }
-}
-
-@Composable
-fun HelloWelcomeAnimation() {
-    val infinite = rememberInfiniteTransition(label = "helloAnim")
-    val pulse by infinite.animateFloat(
-        initialValue = 0.96f,
-        targetValue = 1.03f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(1800, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "helloPulse"
-    )
-    val sweep by infinite.animateFloat(
-        initialValue = 0.25f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(2200, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "helloSweep"
-    )
-
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .scale(pulse),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.Center
-    ) {
-        Canvas(modifier = Modifier.size(width = 240.dp, height = 96.dp)) {
-            val w = size.width
-            val h = size.height
-            val stroke = Stroke(width = 9f, cap = StrokeCap.Round, join = StrokeJoin.Round)
-            val brush = Brush.horizontalGradient(
-                listOf(Color(0xFF111111), Color(0xFF2B7BFF), Color(0xFF111111))
-            )
-
-            // Stylized iPhone-inspired "hello" cursive strokes
-            val hPath = Path().apply {
-                moveTo(w * 0.10f, h * 0.18f)
-                lineTo(w * 0.10f, h * 0.80f)
-                moveTo(w * 0.10f, h * 0.56f)
-                quadraticTo(w * 0.22f, h * 0.42f, w * 0.24f, h * 0.80f)
-            }
-            val ePath = Path().apply {
-                moveTo(w * 0.31f, h * 0.64f)
-                quadraticTo(w * 0.44f, h * 0.58f, w * 0.42f, h * 0.50f)
-                quadraticTo(w * 0.31f, h * 0.48f, w * 0.31f, h * 0.66f)
-                quadraticTo(w * 0.32f, h * 0.82f, w * 0.45f, h * 0.78f)
-            }
-            val l1Path = Path().apply {
-                moveTo(w * 0.52f, h * 0.18f)
-                lineTo(w * 0.52f, h * 0.80f)
-            }
-            val l2Path = Path().apply {
-                moveTo(w * 0.61f, h * 0.18f)
-                lineTo(w * 0.61f, h * 0.80f)
-            }
-            val oPath = Path().apply {
-                addOval(androidx.compose.ui.geometry.Rect(w * 0.69f, h * 0.50f, w * 0.89f, h * 0.81f))
-            }
-
-            val alpha = sweep.coerceIn(0.35f, 1f)
-            drawPath(hPath, brush = brush, style = stroke, alpha = alpha)
-            drawPath(ePath, brush = brush, style = stroke, alpha = alpha)
-            drawPath(l1Path, brush = brush, style = stroke, alpha = alpha)
-            drawPath(l2Path, brush = brush, style = stroke, alpha = alpha)
-            drawPath(oPath, brush = brush, style = stroke, alpha = alpha)
-            drawCircle(
-                color = Color(0xFF2B7BFF),
-                radius = 5f,
-                center = Offset(w * 0.93f, h * 0.77f),
-                alpha = alpha
-            )
-        }
-        Spacer(Modifier.height(6.dp))
-        Text(
-            text = "hello",
-            fontSize = 22.sp,
-            fontWeight = FontWeight.Medium,
-            color = Color(0xFF5A606B)
-        )
     }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun AeroWhiteScreen(vm: AeroViewModel) {
-    val state by vm.uiState.collectAsState()
+fun AeroAppRoot(vm: AeroViewModel = viewModel()) {
     val context = LocalContext.current
-    val snackbarHostState = remember { SnackbarHostState() }
-    val scope = rememberCoroutineScope()
-    val listState = rememberLazyListState()
+    val state by vm.uiState.collectAsState()
+    LaunchedEffect(Unit) { vm.initApp(context) }
+
+    val activeSession = state.sessions.firstOrNull { it.id == state.activeSessionId }
+        ?: state.sessions.firstOrNull()
+        ?: ChatSession(title = "New chat")
 
     var inputText by remember { mutableStateOf("") }
-    var showApiDialog by remember { mutableStateOf(false) }
+    var editingTargetId by remember { mutableStateOf<String?>(null) }
     var showAttachMenu by remember { mutableStateOf(false) }
-    var showVoiceOverlay by remember { mutableStateOf(false) }
+    var pendingAttachmentName by remember { mutableStateOf<String?>(null) }
+    var pendingAttachmentType by remember { mutableStateOf<String?>(null) }
+    var pendingImageBase64 by remember { mutableStateOf<String?>(null) }
+    var pendingPdfText by remember { mutableStateOf<String?>(null) }
+    var pendingCameraUri by remember { mutableStateOf<Uri?>(null) }
 
-    val modelPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
-        if (uri != null) {
-            val name = uri.lastPathSegment?.substringAfterLast('/') ?: "model.task"
-            vm.loadOfflineModel(uri, name)
+    val listState = rememberLazyListState()
+
+    LaunchedEffect(activeSession.messages.size, state.streamTick) {
+        if (activeSession.messages.isNotEmpty()) {
+            val lastIdx = activeSession.messages.lastIndex
+            listState.animateScrollToItem(lastIdx)
         }
     }
-    val imagePicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
-        if (uri != null) {
-            val name = uri.lastPathSegment?.substringAfterLast('/') ?: "image.jpg"
-            vm.attachImage(uri, name)
+
+    val imagePicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        uri?.let {
+            val base64 = uriToBase64Jpeg(context, it)
+            pendingAttachmentName = queryFileName(context, it) ?: "image.jpg"
+            pendingAttachmentType = "image"
+            pendingImageBase64 = base64
+            pendingPdfText = null
         }
     }
-    val pdfPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
-        if (uri != null) {
-            val name = uri.lastPathSegment?.substringAfterLast('/') ?: "document.pdf"
-            vm.attachPdf(uri, name)
+
+    val pdfPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        uri?.let {
+            val name = queryFileName(context, it) ?: "document.pdf"
+            val text = readTextPreview(context, it)
+            pendingAttachmentName = name
+            pendingAttachmentType = "pdf"
+            pendingPdfText = text
+            pendingImageBase64 = null
+        }
+    }
+
+    val cameraLauncher = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { ok ->
+        if (ok && pendingCameraUri != null) {
+            val base64 = uriToBase64Jpeg(context, pendingCameraUri!!)
+            pendingAttachmentName = "photo_${System.currentTimeMillis()}.jpg"
+            pendingAttachmentType = "camera"
+            pendingImageBase64 = base64
+            pendingPdfText = null
+        }
+    }
+
+    val cameraPermissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) {
+            val uri = createTempImageUri(context)
+            pendingCameraUri = uri
+            cameraLauncher.launch(uri)
+        } else {
+            Toast.makeText(context, "Camera permission required", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    val modelFilePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        uri?.let {
+            val name = queryFileName(context, it) ?: "model.bin"
+            vm.loadOfflineModel(context, it, name)
         }
     }
 
     val speechLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { res ->
-        val matches = res.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
-        val spoken = matches?.firstOrNull()
-        if (!spoken.isNullOrBlank()) {
-            vm.sendMessage(spoken)
-        }
-    }
-
-    val audioPermissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        if (granted) {
-            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+        if (res.resultCode == Activity.RESULT_OK) {
+            val spoken = res.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull()
+            if (!spoken.isNullOrBlank()) {
+                inputText = if (inputText.isBlank()) spoken else "$inputText $spoken"
             }
-            speechLauncher.launch(intent)
-        } else {
-            scope.launch { snackbarHostState.showSnackbar("Microphone permission required") }
         }
     }
 
-    fun launchSpeechInput() {
-        val granted = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
-        if (granted) {
-            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-            }
-            speechLauncher.launch(intent)
-        } else {
-            audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
-        }
+    val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
+    LaunchedEffect(state.showDrawer) {
+        if (state.showDrawer) drawerState.open() else drawerState.close()
     }
 
-    LaunchedEffect(state.messages.size, state.messages.lastOrNull()?.content?.length) {
-        if (state.messages.isNotEmpty()) {
-            listState.animateScrollToItem(state.messages.lastIndex)
-        }
-    }
-
-    Scaffold(
-        containerColor = Color.White,
-        snackbarHost = { SnackbarHost(snackbarHostState) },
-        topBar = {
-            Surface(color = Color.White, shadowElevation = 1.dp) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .statusBarsPadding()
-                        .padding(horizontal = 14.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    LiquidGlassButton(onClick = { showApiDialog = true }) {
-                        Icon(Icons.Outlined.Key, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(5.dp))
-                        Text("API Key", fontSize = 13.sp, fontWeight = FontWeight.Medium)
-                    }
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("AeroLLM", fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
-                        Text(
-                            text = if (state.mode == InferenceMode.ONLINE_BYOK)
-                                "${state.provider.uppercase()} • ${state.modelName}"
-                            else
-                                "Offline • ${state.offlineModelName.ifBlank { "No model" }}",
-                            fontSize = 11.sp,
-                            color = Color(0xFF646A75),
-                            maxLines = 1
-                        )
-                    }
-                    LiquidGlassButton(onClick = { vm.toggleVoiceReply() }) {
-                        Icon(
-                            if (state.voiceReplyEnabled) Icons.Outlined.VolumeUp else Icons.Outlined.VolumeOff,
-                            contentDescription = "TTS",
-                            modifier = Modifier.size(17.dp)
-                        )
-                    }
-                    LiquidGlassButton(onClick = { vm.clearChat() }) {
-                        Icon(Icons.Outlined.DeleteSweep, contentDescription = "Clear", modifier = Modifier.size(17.dp))
-                    }
-                }
-            }
+    ModalNavigationDrawer(
+        drawerState = drawerState,
+        gesturesEnabled = true,
+        drawerContent = {
+            GeminiStyleDrawer(
+                state = state,
+                onDismiss = { vm.openDrawer(false) },
+                onNewChat = { vm.createNewChat(context, state.activeNotebookFilter) },
+                onSelectTab = { vm.setDrawerTab(it) },
+                onSearchChange = { vm.setSearchQuery(it) },
+                onSelectNotebook = { vm.setNotebookFilter(it) },
+                onAddNotebook = { vm.addNotebook(context, it) },
+                onSelectSession = { vm.selectSession(context, it) },
+                onTogglePin = { vm.togglePinSession(context, it) },
+                onOpenSettings = {
+                    vm.openDrawer(false)
+                    vm.openHistorySettings(true)
+                },
+            )
         },
-        bottomBar = {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(Color.White)
-                    .navigationBarsPadding()
-                    .padding(horizontal = 12.dp, vertical = 8.dp)
-            ) {
-                state.attachment?.let { att ->
-                    Surface(
-                        color = Color(0xFFF3F6FB),
-                        shape = RoundedCornerShape(16.dp),
-                        border = BorderStroke(1.dp, Color(0xFFDCE4F2)),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(bottom = 8.dp)
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(8.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            att.previewBitmap?.let { bmp ->
-                                Image(
-                                    bitmap = bmp.asImageBitmap(),
-                                    contentDescription = null,
-                                    modifier = Modifier
-                                        .size(42.dp)
-                                        .clip(RoundedCornerShape(10.dp))
-                                )
-                                Spacer(Modifier.width(8.dp))
-                            }
-                            Text(att.label, modifier = Modifier.weight(1f), fontSize = 13.sp, maxLines = 1)
-                            IconButton(onClick = { vm.clearAttachment() }, modifier = Modifier.size(28.dp)) {
-                                Icon(Icons.Outlined.Close, contentDescription = "Remove", modifier = Modifier.size(16.dp))
-                            }
-                        }
-                    }
-                }
-
-                // ChatGPT-style floating bottom bar with Liquid iOS buttons
-                Surface(
-                    color = Color(0xFFF8F9FB),
-                    shape = RoundedCornerShape(28.dp),
-                    shadowElevation = 6.dp,
-                    border = BorderStroke(1.dp, Color(0xFFE6EAF0))
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 8.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Box {
-                            LiquidGlassButton(
-                                onClick = { showAttachMenu = true },
-                                modifier = Modifier.size(40.dp)
-                            ) {
-                                Icon(Icons.Outlined.Add, contentDescription = "Attach", modifier = Modifier.size(20.dp))
-                            }
-                            DropdownMenu(expanded = showAttachMenu, onDismissRequest = { showAttachMenu = false }) {
-                                DropdownMenuItem(
-                                    text = { Text("Image / Vision") },
-                                    leadingIcon = { Icon(Icons.Outlined.Image, null) },
-                                    onClick = {
-                                        showAttachMenu = false
-                                        imagePicker.launch("image/*")
-                                    }
-                                )
-                                DropdownMenuItem(
-                                    text = { Text("PDF Document") },
-                                    leadingIcon = { Icon(Icons.Outlined.PictureAsPdf, null) },
-                                    onClick = {
-                                        showAttachMenu = false
-                                        pdfPicker.launch(arrayOf("application/pdf"))
-                                    }
-                                )
-                            }
-                        }
-
-                        Spacer(Modifier.width(6.dp))
-
-                        TextField(
-                            value = inputText,
-                            onValueChange = { inputText = it },
-                            modifier = Modifier.weight(1f),
-                            placeholder = { Text("Ask AeroLLM", color = Color(0xFF7B818C)) },
-                            maxLines = 4,
-                            colors = TextFieldDefaults.colors(
-                                focusedContainerColor = Color.Transparent,
-                                unfocusedContainerColor = Color.Transparent,
-                                focusedIndicatorColor = Color.Transparent,
-                                unfocusedIndicatorColor = Color.Transparent
-                            )
-                        )
-
-                        LiquidGlassButton(
-                            onClick = { launchSpeechInput() },
-                            modifier = Modifier.size(40.dp)
-                        ) {
-                            Icon(Icons.Rounded.Mic, contentDescription = "Mic", modifier = Modifier.size(19.dp))
-                        }
-
-                        Spacer(Modifier.width(6.dp))
-
-                        val canSend = !state.isGenerating && (inputText.isNotBlank() || state.attachment != null)
-                        if (canSend) {
-                            LiquidGlassButton(
-                                onClick = {
-                                    val t = inputText
-                                    inputText = ""
-                                    vm.sendMessage(t)
-                                },
-                                accent = true,
-                                modifier = Modifier.size(42.dp)
-                            ) {
-                                Icon(Icons.Rounded.ArrowUpward, contentDescription = "Send", modifier = Modifier.size(20.dp))
-                            }
-                        } else {
-                            LiquidGlassButton(
-                                onClick = { showVoiceOverlay = true },
-                                accent = true,
-                                modifier = Modifier.size(42.dp)
-                            ) {
-                                Icon(Icons.Rounded.GraphicEq, contentDescription = "Voice Mode", modifier = Modifier.size(20.dp))
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    ) { padding ->
-        Column(
+    ) {
+        Scaffold(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(padding)
-                .padding(horizontal = 12.dp)
-        ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(vertical = 8.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                LiquidGlassButton(
-                    onClick = { vm.setMode(InferenceMode.ONLINE_BYOK) },
-                    accent = state.mode == InferenceMode.ONLINE_BYOK
-                ) {
-                    Text("Online BYOK", fontSize = 12.sp, fontWeight = FontWeight.Medium)
-                }
-                LiquidGlassButton(
-                    onClick = { vm.setMode(InferenceMode.OFFLINE_BYOM) },
-                    accent = state.mode == InferenceMode.OFFLINE_BYOM
-                ) {
-                    Text("Offline BYOM", fontSize = 12.sp, fontWeight = FontWeight.Medium)
-                }
-            }
-
-            if (state.mode == InferenceMode.OFFLINE_BYOM) {
-                Surface(
-                    color = Color(0xFFF6F8FB),
-                    shape = RoundedCornerShape(18.dp),
-                    border = BorderStroke(1.dp, Color(0xFFE3E8F0)),
+                .background(Color.White)
+                .statusBarsPadding()
+                .navigationBarsPadding(),
+            containerColor = Color.White,
+            topBar = {
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(bottom = 8.dp)
+                        .background(Color.White)
+                        .padding(horizontal = 14.dp, vertical = 8.dp),
                 ) {
-                    Column(Modifier.padding(12.dp)) {
-                        LiquidGlassButton(
-                            onClick = { modelPicker.launch(arrayOf("*/*")) },
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Text("Select Model File (.task / .bin)", fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            GlassCircleButton(
+                                icon = Icons.Default.Menu,
+                                contentDescription = "Menu",
+                                onClick = { vm.openDrawer(true) },
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            GlassPillButton(
+                                icon = Icons.Default.Key,
+                                label = "API Key",
+                                onClick = { vm.openApiSettings(true) },
+                            )
+                            Spacer(Modifier.width(10.dp))
+                            Column {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    val logoRes = context.resources.getIdentifier("aero_logo", "drawable", context.packageName)
+                                    if (logoRes != 0) {
+                                        Image(
+                                            painter = painterResource(id = logoRes),
+                                            contentDescription = "AeroLLM Logo",
+                                            modifier = Modifier
+                                                .size(20.dp)
+                                                .clip(CircleShape),
+                                            contentScale = ContentScale.Crop,
+                                        )
+                                        Spacer(Modifier.width(6.dp))
+                                    }
+                                    Text(
+                                        text = "AeroLLM",
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 17.sp,
+                                        color = Color(0xFF111318),
+                                    )
+                                }
+                                Text(
+                                    text = if (state.mode == "ONLINE") {
+                                        "${state.apiConfig.provider.uppercase()} • ${state.apiConfig.modelName}"
+                                    } else {
+                                        "Offline • ${state.offlineModelName ?: "No model"}"
+                                    },
+                                    fontSize = 11.sp,
+                                    color = Color(0xFF6B7280),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
                         }
-                        Spacer(Modifier.height(6.dp))
-                        Text(state.offlineStatus, fontSize = 12.sp, color = Color(0xFF4A505A))
-                    }
-                }
-            }
 
-            if (state.messages.isEmpty()) {
-                Box(modifier = Modifier.weight(1f)) {
-                    HelloWelcomeAnimation()
-                }
-            } else {
-                LazyColumn(
-                    state = listState,
-                    modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                    contentPadding = PaddingValues(vertical = 8.dp)
-                ) {
-                    items(state.messages, key = { it.id }) { msg ->
-                        val isUser = msg.role == "user"
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            GlassCircleButton(
+                                icon = if (state.ttsEnabled) Icons.Default.VolumeUp else Icons.Default.VolumeOff,
+                                contentDescription = "TTS",
+                                tint = if (state.ttsEnabled) Color(0xFF1D6BFF) else Color(0xFF111318),
+                                onClick = { vm.toggleTts() },
+                            )
+                            GlassCircleButton(
+                                icon = Icons.Default.Settings,
+                                contentDescription = "Settings & History",
+                                onClick = { vm.openHistorySettings(true) },
+                            )
+                        }
+                    }
+
+                    Spacer(Modifier.height(10.dp))
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        ModeChip(
+                            label = "Online BYOK",
+                            selected = state.mode == "ONLINE",
+                            onClick = { vm.setMode(context, "ONLINE") },
+                        )
+                        ModeChip(
+                            label = "Offline BYOM",
+                            selected = state.mode == "OFFLINE",
+                            onClick = { vm.setMode(context, "OFFLINE") },
+                        )
+                    }
+
+                    if (state.mode == "OFFLINE") {
+                        Spacer(Modifier.height(8.dp))
                         Surface(
-                            color = if (isUser) Color(0xFFEBF2FF) else Color(0xFFF6F7F9),
-                            shape = RoundedCornerShape(18.dp),
-                            border = BorderStroke(1.dp, if (isUser) Color(0xFFD2E2FF) else Color(0xFFE8ECF2)),
-                            modifier = Modifier.fillMaxWidth()
+                            shape = RoundedCornerShape(22.dp),
+                            color = Color(0xFFF4F6FA),
+                            border = BorderStroke(1.dp, Color(0xFFE5E9F0)),
+                            modifier = Modifier.fillMaxWidth(),
                         ) {
-                            Column(Modifier.padding(12.dp)) {
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
+                            Column(
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                            ) {
+                                Surface(
+                                    shape = RoundedCornerShape(18.dp),
+                                    color = Color.White,
+                                    shadowElevation = 2.dp,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable {
+                                            modelFilePicker.launch(arrayOf("*/*"))
+                                        },
                                 ) {
                                     Text(
-                                        text = if (isUser) "You" else "AeroLLM",
-                                        fontSize = 12.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = Color(0xFF343A46)
+                                        text = "Select Model File (.task / .bin / .gguf / .tflite)",
+                                        modifier = Modifier
+                                            .padding(vertical = 10.dp, horizontal = 12.dp)
+                                            .align(Alignment.CenterHorizontally),
+                                        fontWeight = FontWeight.Medium,
+                                        fontSize = 13.sp,
+                                        color = Color(0xFF111318),
                                     )
-                                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                                        if (!isUser && msg.content.isNotBlank()) {
-                                            IconButton(
-                                                onClick = { vm.speak(msg.content) },
-                                                modifier = Modifier.size(28.dp)
-                                            ) {
-                                                Icon(Icons.Outlined.VolumeUp, contentDescription = "Speak", modifier = Modifier.size(16.dp))
-                                            }
-                                        }
-                                        IconButton(
-                                            onClick = {
-                                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                                cm.setPrimaryClip(ClipData.newPlainText("message", msg.content))
-                                                scope.launch { snackbarHostState.showSnackbar("Copied") }
-                                            },
-                                            modifier = Modifier.size(28.dp)
-                                        ) {
-                                            Icon(Icons.Outlined.ContentCopy, contentDescription = "Copy", modifier = Modifier.size(16.dp))
-                                        }
+                                }
+                                Spacer(Modifier.height(4.dp))
+                                Text(
+                                    text = state.offlineModelName?.let { "Loaded: $it" } ?: "No offline model loaded",
+                                    fontSize = 12.sp,
+                                    color = Color(0xFF6B7280),
+                                )
+                            }
+                        }
+                    }
+
+                    state.errorBanner?.let { err ->
+                        Spacer(Modifier.height(6.dp))
+                        Surface(
+                            color = Color(0xFFFFF1F2),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(
+                                text = err,
+                                color = Color(0xFF9F1239),
+                                fontSize = 12.sp,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                            )
+                        }
+                    }
+                }
+            },
+            bottomBar = {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(Color.White)
+                        .imePadding()
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                ) {
+                    if (editingTargetId != null) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(bottom = 6.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text("Editing message...", fontSize = 12.sp, color = Color(0xFF1D6BFF))
+                            Text(
+                                "Cancel",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = Color(0xFF6B7280),
+                                modifier = Modifier.clickable {
+                                    editingTargetId = null
+                                    inputText = ""
+                                    vm.cancelEditMessage()
+                                },
+                            )
+                        }
+                    }
+
+                    if (pendingAttachmentName != null) {
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = Color(0xFFF1F5F9),
+                            modifier = Modifier.padding(bottom = 8.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Icon(Icons.Default.AttachFile, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text(pendingAttachmentName!!, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Spacer(Modifier.width(8.dp))
+                                Icon(
+                                    Icons.Default.Close,
+                                    contentDescription = "Remove",
+                                    modifier = Modifier
+                                        .size(16.dp)
+                                        .clickable {
+                                            pendingAttachmentName = null
+                                            pendingAttachmentType = null
+                                            pendingImageBase64 = null
+                                            pendingPdfText = null
+                                        },
+                                )
+                            }
+                        }
+                    }
+
+                    AnimatedVisibility(visible = showAttachMenu) {
+                        Surface(
+                            shape = RoundedCornerShape(18.dp),
+                            color = Color(0xFFF8FAFC),
+                            shadowElevation = 6.dp,
+                            border = BorderStroke(1.dp, Color(0xFFE2E8F0)),
+                            modifier = Modifier.padding(bottom = 8.dp),
+                        ) {
+                            Column(modifier = Modifier.padding(6.dp)) {
+                                AttachmentMenuRow(Icons.Default.PhotoCamera, "Take Photo (Camera)") {
+                                    showAttachMenu = false
+                                    if (ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+                                        val uri = createTempImageUri(context)
+                                        pendingCameraUri = uri
+                                        cameraLauncher.launch(uri)
+                                    } else {
+                                        cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
                                     }
                                 }
-                                msg.attachmentLabel?.let { label ->
-                                    Text(
-                                        text = "Attachment: $label",
-                                        fontSize = 11.sp,
-                                        color = Color(0xFF1D63E8),
-                                        modifier = Modifier.padding(bottom = 4.dp)
-                                    )
+                                AttachmentMenuRow(Icons.Default.Image, "Image / Vision") {
+                                    showAttachMenu = false
+                                    imagePicker.launch("image/*")
                                 }
-                                if (msg.isStreaming && msg.content.isBlank()) {
-                                    Text("Thinking...", color = Color(0xFF646A75))
-                                } else {
-                                    Text(msg.content, color = Color(0xFF141619), lineHeight = 20.sp)
+                                AttachmentMenuRow(Icons.Default.PictureAsPdf, "PDF Document") {
+                                    showAttachMenu = false
+                                    pdfPicker.launch(arrayOf("application/pdf", "text/plain"))
                                 }
                             }
+                        }
+                    }
+
+                    GlassInputPillBar(
+                        value = inputText,
+                        onValueChange = { inputText = it },
+                        isGenerating = state.isGenerating,
+                        onPlusClick = { showAttachMenu = !showAttachMenu },
+                        onMicClick = {
+                            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                            }
+                            runCatching { speechLauncher.launch(intent) }
+                        },
+                        onSendOrVoiceClick = {
+                            if (inputText.isNotBlank() || pendingAttachmentName != null) {
+                                val targetEdit = editingTargetId
+                                vm.sendPrompt(
+                                    context = context,
+                                    promptText = inputText,
+                                    attachmentName = pendingAttachmentName,
+                                    attachmentType = pendingAttachmentType,
+                                    imageBase64 = pendingImageBase64,
+                                    pdfContext = pendingPdfText,
+                                    replaceFromMessageId = targetEdit,
+                                )
+                                inputText = ""
+                                editingTargetId = null
+                                pendingAttachmentName = null
+                                pendingAttachmentType = null
+                                pendingImageBase64 = null
+                                pendingPdfText = null
+                                showAttachMenu = false
+                            } else {
+                                vm.toggleTts()
+                            }
+                        },
+                    )
+                }
+            },
+        ) { innerPadding ->
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding),
+            ) {
+                if (activeSession.messages.isEmpty()) {
+                    Box(
+                        modifier = Modifier.fillMaxSize(),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        AnimatedGlassHello()
+                    }
+                } else {
+                    LazyColumn(
+                        state = listState,
+                        modifier = Modifier.fillMaxSize(),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        items(activeSession.messages, key = { it.id }) { msg ->
+                            ChatBubbleWithMenu(
+                                message = msg,
+                                onEditUserPrompt = {
+                                    editingTargetId = msg.id
+                                    inputText = msg.text
+                                    vm.startEditMessage(msg.id)
+                                },
+                                onShare = { text ->
+                                    val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                                        type = "text/plain"
+                                        putExtra(Intent.EXTRA_TEXT, text)
+                                    }
+                                    context.startActivity(Intent.createChooser(shareIntent, "Share"))
+                                },
+                                onCopy = { text ->
+                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                    cm.setPrimaryClip(ClipData.newPlainText("AeroLLM", text))
+                                    Toast.makeText(context, "Copied", Toast.LENGTH_SHORT).show()
+                                },
+                            )
                         }
                     }
                 }
@@ -1103,104 +1152,640 @@ fun AeroWhiteScreen(vm: AeroViewModel) {
         }
     }
 
-    if (showVoiceOverlay) {
-        AlertDialog(
-            onDismissRequest = {
-                vm.stopSpeaking()
-                showVoiceOverlay = false
-            },
-            containerColor = Color.White,
-            title = { Text("Voice Mode") },
-            text = {
-                Column(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(92.dp)
-                            .clip(CircleShape)
-                            .background(Color(0xFFEAF1FF)),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(Icons.Rounded.GraphicEq, contentDescription = null, modifier = Modifier.size(40.dp), tint = Color(0xFF1D63E8))
-                    }
-                    Text("Tap Speak to ask a question. Replies use free on-device TTS.", fontSize = 13.sp, color = Color(0xFF4A505A))
-                }
-            },
-            confirmButton = {
-                LiquidGlassButton(onClick = { launchSpeechInput() }, accent = true) {
-                    Icon(Icons.Rounded.Mic, null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text("Speak")
-                }
-            },
-            dismissButton = {
-                LiquidGlassButton(onClick = {
-                    vm.stopSpeaking()
-                    showVoiceOverlay = false
-                }) {
-                    Icon(Icons.Rounded.Stop, null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text("Close")
-                }
-            }
+    if (state.showApiSettingsDialog) {
+        UnchangedApiSettingsDialog(
+            initial = state.apiConfig,
+            onDismiss = { vm.openApiSettings(false) },
+            onSave = { vm.saveApiConfig(context, it) },
         )
     }
 
-    if (showApiDialog) {
-        ApiSettingsDialog(
-            state = state,
-            onDismiss = { showApiDialog = false },
-            onSave = { p, k, u, m ->
-                vm.saveApiSettings(p, k, u, m)
-                showApiDialog = false
-            }
+    if (state.showHistorySettingsSheet) {
+        ModalBottomSheet(
+            onDismissRequest = { vm.openHistorySettings(false) },
+            containerColor = Color.White,
+        ) {
+            HistoryAndSettingsSheet(
+                state = state,
+                onSelectSession = { vm.selectSession(context, it) },
+                onTogglePin = { vm.togglePinSession(context, it) },
+                onDeleteSession = { vm.deleteSession(context, it) },
+                onClearAll = { vm.clearAllHistory(context) },
+                onOpenApiSettings = {
+                    vm.openHistorySettings(false)
+                    vm.openApiSettings(true)
+                },
+            )
+        }
+    }
+}
+
+@Composable
+fun AnimatedGlassHello() {
+    val transition = rememberInfiniteTransition(label = "hello_anim")
+    val drawProgress by transition.animateFloat(
+        initialValue = 0.35f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 2200, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Reverse,
+        ),
+        label = "stroke_progress",
+    )
+    val glowAlpha by transition.animateFloat(
+        initialValue = 0.65f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1600, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Reverse,
+        ),
+        label = "glow_alpha",
+    )
+
+    Canvas(
+        modifier = Modifier
+            .fillMaxWidth(0.78f)
+            .height(140.dp)
+            .alpha(glowAlpha),
+    ) {
+        val w = size.width
+        val h = size.height
+        val strokeWidth = 11.dp.toPx()
+
+        val cursiveHello = Path().apply {
+            moveTo(w * 0.08f, h * 0.84f)
+            cubicTo(w * 0.16f, h * 0.52f, w * 0.23f, h * 0.14f, w * 0.26f, h * 0.16f)
+            cubicTo(w * 0.28f, h * 0.36f, w * 0.19f, h * 0.70f, w * 0.16f, h * 0.84f)
+            cubicTo(w * 0.22f, h * 0.55f, w * 0.33f, h * 0.52f, w * 0.33f, h * 0.82f)
+            cubicTo(w * 0.37f, h * 0.74f, w * 0.48f, h * 0.64f, w * 0.46f, h * 0.56f)
+            cubicTo(w * 0.40f, h * 0.54f, w * 0.35f, h * 0.74f, w * 0.45f, h * 0.83f)
+            cubicTo(w * 0.52f, h * 0.85f, w * 0.58f, h * 0.74f, w * 0.61f, h * 0.64f)
+            cubicTo(w * 0.67f, h * 0.42f, w * 0.71f, h * 0.16f, w * 0.72f, h * 0.18f)
+            cubicTo(w * 0.70f, h * 0.48f, w * 0.63f, h * 0.76f, w * 0.69f, h * 0.84f)
+            cubicTo(w * 0.76f, h * 0.55f, w * 0.82f, h * 0.18f, w * 0.83f, h * 0.20f)
+            cubicTo(w * 0.80f, h * 0.52f, w * 0.74f, h * 0.78f, w * 0.80f, h * 0.84f)
+            cubicTo(w * 0.86f, h * 0.85f, w * 0.94f, h * 0.74f, w * 0.91f, h * 0.60f)
+            cubicTo(w * 0.85f, h * 0.56f, w * 0.80f, h * 0.72f, w * 0.88f, h * 0.80f)
+            cubicTo(w * 0.94f, h * 0.82f, w * 0.98f, h * 0.73f, w * 0.99f, h * 0.70f)
+        }
+
+        val brush = Brush.linearGradient(
+            colors = listOf(Color(0xFF8FA2B7), Color(0xFFD8E4F2), Color(0xFF475569)),
+            start = Offset(0f, 0f),
+            end = Offset(w, h),
+        )
+        drawPath(
+            path = cursiveHello,
+            brush = brush,
+            style = Stroke(width = strokeWidth, cap = StrokeCap.Round, join = StrokeJoin.Round),
+            alpha = drawProgress.coerceIn(0.45f, 1f),
         )
     }
 }
 
 @Composable
-fun ApiSettingsDialog(
+fun GlassInputPillBar(
+    value: String,
+    onValueChange: (String) -> Unit,
+    isGenerating: Boolean,
+    onPlusClick: () -> Unit,
+    onMicClick: () -> Unit,
+    onSendOrVoiceClick: () -> Unit,
+) {
+    Surface(
+        shape = RoundedCornerShape(36.dp),
+        color = Color(0xFFF3F5F9).copy(alpha = 0.95f),
+        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.9f)),
+        shadowElevation = 8.dp,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 8.dp, vertical = 7.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            GlossyBubbleButton(
+                size = 44.dp,
+                brush = Brush.verticalGradient(listOf(Color.White, Color(0xFFE2E8F0))),
+                icon = Icons.Default.Add,
+                tint = Color(0xFF1E293B),
+                onClick = onPlusClick,
+            )
+
+            TextField(
+                value = value,
+                onValueChange = onValueChange,
+                placeholder = { Text("Ask AeroLLM", color = Color(0xFF64748B), fontSize = 15.sp) },
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(horizontal = 4.dp),
+                colors = TextFieldDefaults.colors(
+                    focusedContainerColor = Color.Transparent,
+                    unfocusedContainerColor = Color.Transparent,
+                    focusedIndicatorColor = Color.Transparent,
+                    unfocusedIndicatorColor = Color.Transparent,
+                    cursorColor = Color(0xFF1D6BFF),
+                ),
+                singleLine = false,
+                maxLines = 4,
+            )
+
+            GlossyBubbleButton(
+                size = 42.dp,
+                brush = Brush.verticalGradient(listOf(Color.White, Color(0xFFE2E8F0))),
+                icon = Icons.Default.Mic,
+                tint = Color(0xFF1E293B),
+                onClick = onMicClick,
+            )
+
+            Spacer(Modifier.width(6.dp))
+
+            val showSend = value.isNotBlank() && !isGenerating
+            GlossyBubbleButton(
+                size = 46.dp,
+                brush = Brush.verticalGradient(listOf(Color(0xFF4F93FF), Color(0xFF0055FF))),
+                icon = if (showSend) Icons.AutoMirrored.Filled.Send else Icons.Default.GraphicEq,
+                tint = Color.White,
+                onClick = onSendOrVoiceClick,
+            )
+        }
+    }
+}
+
+@Composable
+fun GlossyBubbleButton(
+    size: androidx.compose.ui.unit.Dp,
+    brush: Brush,
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    tint: Color,
+    onClick: () -> Unit,
+) {
+    Box(
+        modifier = Modifier
+            .size(size)
+            .shadow(4.dp, CircleShape)
+            .clip(CircleShape)
+            .background(brush)
+            .clickable(onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(20.dp))
+    }
+}
+
+@Composable
+fun GlassCircleButton(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    contentDescription: String,
+    tint: Color = Color(0xFF111318),
+    onClick: () -> Unit,
+) {
+    Surface(
+        shape = CircleShape,
+        color = Color(0xFFF6F7FA),
+        shadowElevation = 3.dp,
+        modifier = Modifier
+            .size(40.dp)
+            .clickable(onClick = onClick),
+    ) {
+        Box(contentAlignment = Alignment.Center) {
+            Icon(icon, contentDescription = contentDescription, tint = tint, modifier = Modifier.size(20.dp))
+        }
+    }
+}
+
+@Composable
+fun GlassPillButton(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    label: String,
+    onClick: () -> Unit,
+) {
+    Surface(
+        shape = RoundedCornerShape(24.dp),
+        color = Color(0xFFF6F7FA),
+        shadowElevation = 3.dp,
+        modifier = Modifier.clickable(onClick = onClick),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(icon, contentDescription = null, modifier = Modifier.size(16.dp), tint = Color(0xFF111318))
+            Spacer(Modifier.width(6.dp))
+            Text(label, fontWeight = FontWeight.SemiBold, fontSize = 13.sp, color = Color(0xFF111318))
+        }
+    }
+}
+
+@Composable
+fun ModeChip(label: String, selected: Boolean, onClick: () -> Unit) {
+    Surface(
+        shape = RoundedCornerShape(24.dp),
+        color = if (selected) Color(0xFF1D6BFF) else Color(0xFFF4F5F8),
+        shadowElevation = if (selected) 4.dp else 1.dp,
+        modifier = Modifier.clickable(onClick = onClick),
+    ) {
+        Text(
+            text = label,
+            color = if (selected) Color.White else Color(0xFF111318),
+            fontWeight = FontWeight.SemiBold,
+            fontSize = 13.sp,
+            modifier = Modifier.padding(horizontal = 18.dp, vertical = 9.dp),
+        )
+    }
+}
+
+@Composable
+fun AttachmentMenuRow(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    label: String,
+    onClick: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 11.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(icon, contentDescription = null, tint = Color(0xFF1D6BFF), modifier = Modifier.size(20.dp))
+        Spacer(Modifier.width(12.dp))
+        Text(label, fontSize = 14.sp, color = Color(0xFF0F172A))
+    }
+}
+
+@OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
+@Composable
+fun ChatBubbleWithMenu(
+    message: ChatMessage,
+    onEditUserPrompt: () -> Unit,
+    onShare: (String) -> Unit,
+    onCopy: (String) -> Unit,
+) {
+    var showMenu by remember { mutableStateOf(false) }
+    var selectMode by remember { mutableStateOf(false) }
+    val isUser = message.role == "user"
+    val timeLabel = remember(message.timestamp) {
+        SimpleDateFormat("hh:mm a", Locale.US).format(Date(message.timestamp))
+    }
+
+    Box(
+        modifier = Modifier.fillMaxWidth(),
+        contentAlignment = if (isUser) Alignment.CenterEnd else Alignment.CenterStart,
+    ) {
+        Column(horizontalAlignment = if (isUser) Alignment.End else Alignment.Start) {
+            Surface(
+                shape = RoundedCornerShape(20.dp),
+                color = if (isUser) Color(0xFFEAF1FF) else Color(0xFFF4F6FA),
+                modifier = Modifier
+                    .widthIn(max = 310.dp)
+                    .combinedClickable(
+                        onClick = { if (selectMode) selectMode = false },
+                        onLongClick = { showMenu = true },
+                    ),
+            ) {
+                Column(modifier = Modifier.padding(12.dp)) {
+                    if (message.attachmentName != null) {
+                        Text(
+                            text = "[${message.attachmentType ?: "file"}] ${message.attachmentName}",
+                            fontSize = 11.sp,
+                            color = Color(0xFF1D6BFF),
+                            modifier = Modifier.padding(bottom = 4.dp),
+                        )
+                    }
+                    if (!message.imageBase64.isNullOrBlank()) {
+                        val bmp = remember(message.imageBase64) {
+                            runCatching {
+                                val bytes = Base64.decode(message.imageBase64, Base64.DEFAULT)
+                                BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                            }.getOrNull()
+                        }
+                        if (bmp != null) {
+                            Text(
+                                text = "Image attached",
+                                fontSize = 11.sp,
+                                color = Color(0xFF475569),
+                                modifier = Modifier.padding(bottom = 4.dp),
+                            )
+                        }
+                    }
+                    if (selectMode) {
+                        SelectionContainer {
+                            Text(message.text, fontSize = 14.sp, color = Color(0xFF0F172A))
+                        }
+                    } else {
+                        Text(message.text, fontSize = 14.sp, color = Color(0xFF0F172A))
+                    }
+                }
+            }
+
+            DropdownMenu(
+                expanded = showMenu,
+                onDismissRequest = { showMenu = false },
+                containerColor = Color.White,
+            ) {
+                Text(
+                    text = "Today, $timeLabel",
+                    fontSize = 11.sp,
+                    color = Color(0xFF6B7280),
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
+                )
+                DropdownMenuItem(
+                    text = { Text("Copy") },
+                    leadingIcon = { Icon(Icons.Default.ContentCopy, null) },
+                    onClick = { showMenu = false; onCopy(message.text) },
+                )
+                DropdownMenuItem(
+                    text = { Text("Select text") },
+                    leadingIcon = { Icon(Icons.Default.TextFields, null) },
+                    onClick = { showMenu = false; selectMode = true },
+                )
+                if (isUser) {
+                    DropdownMenuItem(
+                        text = { Text("Edit message") },
+                        leadingIcon = { Icon(Icons.Default.Edit, null) },
+                        onClick = { showMenu = false; onEditUserPrompt() },
+                    )
+                }
+                DropdownMenuItem(
+                    text = { Text("Share prompt") },
+                    leadingIcon = { Icon(Icons.Default.Share, null) },
+                    onClick = { showMenu = false; onShare(message.text) },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+fun GeminiStyleDrawer(
     state: AeroUiState,
     onDismiss: () -> Unit,
-    onSave: (String, String, String, String) -> Unit
+    onNewChat: () -> Unit,
+    onSelectTab: (String) -> Unit,
+    onSearchChange: (String) -> Unit,
+    onSelectNotebook: (String?) -> Unit,
+    onAddNotebook: (String) -> Unit,
+    onSelectSession: (String) -> Unit,
+    onTogglePin: (String) -> Unit,
+    onOpenSettings: () -> Unit,
 ) {
-    var provider by remember { mutableStateOf(state.provider) }
-    var apiKey by remember { mutableStateOf(state.apiKey) }
-    var baseUrl by remember { mutableStateOf(state.baseUrl) }
-    var modelName by remember { mutableStateOf(state.modelName) }
-    var revealKey by remember { mutableStateOf(false) }
+    var newNotebookText by remember { mutableStateOf("") }
+    val filteredSessions = state.sessions
+        .filter { s ->
+            val matchQuery = state.searchQuery.isBlank() ||
+                s.title.contains(state.searchQuery, ignoreCase = true) ||
+                s.messages.any { it.text.contains(state.searchQuery, ignoreCase = true) }
+            val matchNb = state.activeNotebookFilter == null || s.notebook == state.activeNotebookFilter
+            matchQuery && matchNb
+        }
+        .sortedWith(compareByDescending<ChatSession> { it.isPinned }.thenByDescending { it.updatedAt })
+
+    ModalDrawerSheet(
+        drawerContainerColor = Color.White,
+        modifier = Modifier.width(310.dp),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(14.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("AeroLLM", fontWeight = FontWeight.Bold, fontSize = 20.sp)
+                IconButton(onClick = onDismiss) { Icon(Icons.Default.Close, null) }
+            }
+
+            DrawerItem(Icons.Default.EditSquare, "New chat") { onNewChat() }
+            OutlinedTextField(
+                value = state.searchQuery,
+                onValueChange = onSearchChange,
+                placeholder = { Text("Search chats", fontSize = 13.sp) },
+                leadingIcon = { Icon(Icons.Default.Search, null) },
+                singleLine = true,
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 6.dp),
+            )
+            DrawerItem(Icons.Default.Image, "Images") { onSelectTab("Images") }
+            DrawerItem(Icons.Default.CollectionsBookmark, "Library") { onSelectTab("Library") }
+
+            HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
+            Text("Notebooks", fontWeight = FontWeight.SemiBold, fontSize = 13.sp, color = Color(0xFF475569))
+            Row(
+                modifier = Modifier
+                    .horizontalScroll(rememberScrollState())
+                    .padding(vertical = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                FilterChip(
+                    selected = state.activeNotebookFilter == null,
+                    onClick = { onSelectNotebook(null) },
+                    label = { Text("All") },
+                )
+                state.notebooks.forEach { nb ->
+                    FilterChip(
+                        selected = state.activeNotebookFilter == nb,
+                        onClick = { onSelectNotebook(nb) },
+                        label = { Text(nb) },
+                    )
+                }
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                OutlinedTextField(
+                    value = newNotebookText,
+                    onValueChange = { newNotebookText = it },
+                    placeholder = { Text("New notebook", fontSize = 12.sp) },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f),
+                )
+                IconButton(onClick = {
+                    onAddNotebook(newNotebookText)
+                    newNotebookText = ""
+                }) {
+                    Icon(Icons.Default.Add, "Add notebook")
+                }
+            }
+
+            Spacer(Modifier.height(8.dp))
+            Text("Recent", fontWeight = FontWeight.SemiBold, fontSize = 13.sp, color = Color(0xFF475569))
+            LazyColumn(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                items(filteredSessions, key = { it.id }) { session ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(if (session.id == state.activeSessionId) Color(0xFFEFF6FF) else Color.Transparent)
+                            .clickable { onSelectSession(session.id) }
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = session.title,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            fontSize = 13.sp,
+                            modifier = Modifier.weight(1f),
+                        )
+                        IconButton(
+                            onClick = { onTogglePin(session.id) },
+                            modifier = Modifier.size(28.dp),
+                        ) {
+                            Icon(
+                                imageVector = if (session.isPinned) Icons.Filled.PushPin else Icons.Outlined.PushPin,
+                                contentDescription = "Pin chat",
+                                tint = if (session.isPinned) Color(0xFF1D6BFF) else Color(0xFF64748B),
+                                modifier = Modifier.size(16.dp),
+                            )
+                        }
+                    }
+                }
+            }
+
+            HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(onClick = onOpenSettings)
+                    .padding(vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text("History & Settings", fontWeight = FontWeight.Medium)
+                Icon(Icons.Default.Settings, contentDescription = null)
+            }
+        }
+    }
+}
+
+@Composable
+private fun DrawerItem(icon: androidx.compose.ui.graphics.vector.ImageVector, label: String, onClick: () -> Unit) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(onClick = onClick)
+            .padding(vertical = 10.dp, horizontal = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(icon, contentDescription = null, modifier = Modifier.size(20.dp))
+        Spacer(Modifier.width(12.dp))
+        Text(label, fontSize = 14.sp)
+    }
+}
+
+@Composable
+fun HistoryAndSettingsSheet(
+    state: AeroUiState,
+    onSelectSession: (String) -> Unit,
+    onTogglePin: (String) -> Unit,
+    onDeleteSession: (String) -> Unit,
+    onClearAll: () -> Unit,
+    onOpenApiSettings: () -> Unit,
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 10.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text("Settings & Search History", fontWeight = FontWeight.Bold, fontSize = 18.sp)
+            TextButton(onClick = onOpenApiSettings) { Text("API Settings") }
+        }
+        Spacer(Modifier.height(6.dp))
+        LazyColumn(
+            modifier = Modifier.heightIn(max = 360.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            items(state.sessions, key = { it.id }) { s ->
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = Color(0xFFF8FAFC),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .clickable { onSelectSession(s.id) }
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(s.title, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text("${s.messages.size} messages", fontSize = 11.sp, color = Color(0xFF64748B))
+                        }
+                        IconButton(onClick = { onTogglePin(s.id) }) {
+                            Icon(
+                                if (s.isPinned) Icons.Filled.PushPin else Icons.Outlined.PushPin,
+                                contentDescription = "Pin",
+                                tint = if (s.isPinned) Color(0xFF1D6BFF) else Color(0xFF64748B),
+                            )
+                        }
+                        IconButton(onClick = { onDeleteSession(s.id) }) {
+                            Icon(Icons.Default.DeleteOutline, contentDescription = "Delete", tint = Color(0xFFDC2626))
+                        }
+                    }
+                }
+            }
+        }
+        Spacer(Modifier.height(10.dp))
+        OutlinedButton(
+            onClick = onClearAll,
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Text("Clear All History", color = Color(0xFFDC2626))
+        }
+        Spacer(Modifier.height(18.dp))
+    }
+}
+
+@Composable
+fun UnchangedApiSettingsDialog(
+    initial: ApiConfig,
+    onDismiss: () -> Unit,
+    onSave: (ApiConfig) -> Unit,
+) {
+    var provider by remember { mutableStateOf(initial.provider) }
+    var apiKey by remember { mutableStateOf(initial.apiKey) }
+    var modelName by remember { mutableStateOf(initial.modelName) }
+    var baseUrl by remember { mutableStateOf(initial.baseUrl) }
+    var showKey by remember { mutableStateOf(false) }
+
+    val providers = listOf("Gemini", "Groq", "Openrouter", "Custom")
 
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = Color.White,
-        title = { Text("API Settings") },
+        title = { Text("API Settings", fontWeight = FontWeight.Bold, fontSize = 22.sp) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    listOf("gemini", "groq", "openrouter", "custom").forEach { p ->
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    providers.forEach { p ->
                         FilterChip(
-                            selected = provider == p,
+                            selected = provider.equals(p, ignoreCase = true),
                             onClick = {
                                 provider = p
-                                when (p) {
-                                    "gemini" -> {
-                                        baseUrl = "https://generativelanguage.googleapis.com/v1beta"
-                                        modelName = "gemini-2.5-flash"
-                                    }
-                                    "groq" -> {
-                                        baseUrl = "https://api.groq.com/openai/v1"
-                                        modelName = "llama-3.3-70b-versatile"
-                                    }
-                                    "openrouter" -> {
-                                        baseUrl = "https://openrouter.ai/api/v1"
-                                        modelName = "meta-llama/llama-3.3-70b-instruct:free"
-                                    }
+                                if (p == "Gemini") {
+                                    modelName = "gemini-2.5-flash"
+                                    baseUrl = "https://generativelanguage.googleapis.com"
                                 }
                             },
-                            label = { Text(p.replaceFirstChar { it.uppercase() }, fontSize = 11.sp) }
+                            label = { Text(p, maxLines = 1) },
                         )
                     }
                 }
@@ -1209,38 +1794,82 @@ fun ApiSettingsDialog(
                     onValueChange = { apiKey = it },
                     label = { Text("API Key") },
                     singleLine = true,
-                    visualTransformation = if (revealKey) VisualTransformation.None else PasswordVisualTransformation(),
+                    visualTransformation = if (showKey) VisualTransformation.None else PasswordVisualTransformation(),
                     trailingIcon = {
-                        TextButton(onClick = { revealKey = !revealKey }) {
-                            Text(if (revealKey) "Hide" else "Show")
+                        TextButton(onClick = { showKey = !showKey }) {
+                            Text(if (showKey) "Hide" else "Show")
                         }
-                    }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
                 )
                 OutlinedTextField(
                     value = modelName,
                     onValueChange = { modelName = it },
                     label = { Text("Model Name") },
-                    singleLine = true
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
                 )
-                if (provider == "custom" || provider == "gemini") {
-                    OutlinedTextField(
-                        value = baseUrl,
-                        onValueChange = { baseUrl = it },
-                        label = { Text("Base URL") },
-                        singleLine = true
-                    )
-                }
+                OutlinedTextField(
+                    value = baseUrl,
+                    onValueChange = { baseUrl = it },
+                    label = { Text("Base URL") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
             }
         },
         confirmButton = {
-            LiquidGlassButton(onClick = { onSave(provider, apiKey, baseUrl, modelName) }, accent = true) {
+            Button(
+                onClick = {
+                    onSave(
+                        ApiConfig(
+                            provider = provider,
+                            apiKey = apiKey.trim(),
+                            modelName = modelName.trim().ifBlank { "gemini-2.5-flash" },
+                            baseUrl = baseUrl.trim().ifBlank { "https://generativelanguage.googleapis.com" },
+                        )
+                    )
+                },
+                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF1D6BFF)),
+            ) {
                 Text("Save")
             }
         },
         dismissButton = {
-            LiquidGlassButton(onClick = onDismiss) {
-                Text("Cancel")
-            }
-        }
+            TextButton(onClick = onDismiss) { Text("Cancel") }
+        },
     )
+}
+
+private fun queryFileName(context: Context, uri: Uri): String? {
+    return runCatching {
+        context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
+            val idx = cursor.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
+            if (idx >= 0 && cursor.moveToFirst()) cursor.getString(idx) else null
+        }
+    }.getOrNull()
+}
+
+private fun uriToBase64Jpeg(context: Context, uri: Uri): String? {
+    return runCatching {
+        val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return null
+        val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return null
+        val out = ByteArrayOutputStream()
+        bmp.compress(Bitmap.CompressFormat.JPEG, 78, out)
+        Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+    }.getOrNull()
+}
+
+private fun readTextPreview(context: Context, uri: Uri): String {
+    return runCatching {
+        context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { reader ->
+            reader.readText().take(4000)
+        } ?: ""
+    }.getOrDefault("")
+}
+
+private fun createTempImageUri(context: Context): Uri {
+    val dir = File(context.cacheDir, "images").apply { mkdirs() }
+    val file = File(dir, "capture_${System.currentTimeMillis()}.jpg")
+    return FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
 }
