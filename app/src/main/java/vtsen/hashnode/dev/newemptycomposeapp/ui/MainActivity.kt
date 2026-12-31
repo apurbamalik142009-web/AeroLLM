@@ -9,10 +9,12 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Shadow
 import android.net.Uri
 import android.os.Bundle
 import android.speech.RecognizerIntent
 import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
 import android.text.format.DateUtils
 import android.util.Base64
 import android.widget.Toast
@@ -21,7 +23,14 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -48,12 +57,16 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
@@ -97,17 +110,20 @@ import java.util.UUID
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
+import kotlin.math.PI
+import kotlin.math.cos
+import kotlin.math.sin
 
 private const val DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
 private const val IMAGE_DIR_NAME = "chat_images"
 
 data class ChatMessage(
     val id: String = UUID.randomUUID().toString(),
-    val role: String,
+    val role: String, // "user" | "assistant"
     val text: String,
     val timestamp: Long = System.currentTimeMillis(),
     val attachmentName: String? = null,
-    val attachmentType: String? = null,
+    val attachmentType: String? = null, // "image" | "pdf" | "camera"
     val imageBase64: String? = null,
 )
 
@@ -128,13 +144,15 @@ data class ApiConfig(
 )
 
 data class AeroUiState(
-    val mode: String = "ONLINE",
+    val mode: String = "ONLINE", // "ONLINE" | "OFFLINE"
     val apiConfig: ApiConfig = ApiConfig(),
     val offlineModelPath: String? = null,
     val offlineModelName: String? = null,
     val sessions: List<ChatSession> = emptyList(),
     val activeSessionId: String = "",
     val isGenerating: Boolean = false,
+    val isListening: Boolean = false,
+    val isSpeaking: Boolean = false,
     val ttsEnabled: Boolean = false,
     val searchQuery: String = "",
     val notebooks: List<String> = listOf("General", "Book"),
@@ -142,7 +160,7 @@ data class AeroUiState(
     val showApiSettingsDialog: Boolean = false,
     val showHistorySettingsSheet: Boolean = false,
     val showDrawer: Boolean = false,
-    val selectedDrawerTab: String = "Chats",
+    val selectedDrawerTab: String = "Chats", // "Chats" | "Images" | "Library"
     val editingMessageId: String? = null,
     val errorBanner: String? = null,
     val streamTick: Int = 0,
@@ -169,6 +187,24 @@ class AeroViewModel : ViewModel() {
             tts = TextToSpeech(context.applicationContext) { status ->
                 if (status == TextToSpeech.SUCCESS) {
                     tts?.language = Locale.US
+                    tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                        override fun onStart(utteranceId: String?) {
+                            _uiState.update { it.copy(isSpeaking = true) }
+                        }
+
+                        override fun onDone(utteranceId: String?) {
+                            _uiState.update { it.copy(isSpeaking = false) }
+                        }
+
+                        @Deprecated("Deprecated in Java")
+                        override fun onError(utteranceId: String?) {
+                            _uiState.update { it.copy(isSpeaking = false) }
+                        }
+
+                        override fun onError(utteranceId: String?, errorCode: Int) {
+                            _uiState.update { it.copy(isSpeaking = false) }
+                        }
+                    })
                 }
             }
         }
@@ -202,7 +238,8 @@ class AeroViewModel : ViewModel() {
             ?: initialSessions.first().id
         val notebooks = runCatching {
             val arr = JSONArray(prefs.getString("notebooks_json", null).orEmpty())
-            List(arr.length()) { arr.getString(it) }
+            val list = List(arr.length()) { arr.getString(it) }
+            if (list.isEmpty()) AeroUiState().notebooks else list
         }.getOrDefault(AeroUiState().notebooks)
 
         _uiState.value = AeroUiState(
@@ -215,7 +252,7 @@ class AeroViewModel : ViewModel() {
             notebooks = notebooks,
         )
 
-        // Restore saved images from disk (runs once, in background)
+        // Restore saved images from disk
         viewModelScope.launch(Dispatchers.IO) {
             val hasImages = initialSessions.any { s ->
                 s.messages.any { it.attachmentType == "image" || it.attachmentType == "camera" }
@@ -253,14 +290,20 @@ class AeroViewModel : ViewModel() {
         }
     }
 
+    fun setListening(listening: Boolean) {
+        _uiState.update { it.copy(isListening = listening) }
+    }
+
     private fun persist(context: Context) {
         val st = _uiState.value
-        // Save image attachments to disk before writing session metadata
-        st.sessions.forEach { session ->
-            session.messages.forEach { msg ->
-                val b64 = msg.imageBase64
-                if (!b64.isNullOrBlank() && (msg.attachmentType == "image" || msg.attachmentType == "camera")) {
-                    saveImageBase64(context, msg.id, b64)
+        // Save image attachments to disk off the main thread
+        viewModelScope.launch(Dispatchers.IO) {
+            st.sessions.forEach { session ->
+                session.messages.forEach { msg ->
+                    val b64 = msg.imageBase64
+                    if (!b64.isNullOrBlank() && (msg.attachmentType == "image" || msg.attachmentType == "camera")) {
+                        saveImageBase64(context, msg.id, b64)
+                    }
                 }
             }
         }
@@ -287,8 +330,12 @@ class AeroViewModel : ViewModel() {
     fun toggleTts() {
         _uiState.update {
             val next = !it.ttsEnabled
-            if (!next) tts?.stop()
-            it.copy(ttsEnabled = next)
+            if (!next) {
+                tts?.stop()
+                it.copy(ttsEnabled = next, isSpeaking = false)
+            } else {
+                it.copy(ttsEnabled = next)
+            }
         }
     }
 
@@ -316,13 +363,31 @@ class AeroViewModel : ViewModel() {
         val clean = name.trim()
         if (clean.isEmpty()) return
         _uiState.update {
-            if (it.notebooks.contains(clean)) it else it.copy(notebooks = it.notebooks + clean)
+            if (it.notebooks.contains(clean)) {
+                it.copy(activeNotebookFilter = clean)
+            } else {
+                it.copy(
+                    notebooks = it.notebooks + clean,
+                    activeNotebookFilter = clean,
+                )
+            }
         }
         persist(context)
     }
 
     fun setNotebookFilter(nb: String?) {
         _uiState.update { it.copy(activeNotebookFilter = nb) }
+    }
+
+    fun setSessionNotebook(context: Context, sessionId: String, notebook: String?) {
+        _uiState.update { st ->
+            st.copy(
+                sessions = st.sessions.map { s ->
+                    if (s.id == sessionId) s.copy(notebook = notebook, updatedAt = System.currentTimeMillis()) else s
+                }
+            )
+        }
+        persist(context)
     }
 
     fun saveApiConfig(context: Context, config: ApiConfig) {
@@ -351,8 +416,10 @@ class AeroViewModel : ViewModel() {
 
     fun createNewChat(context: Context, notebook: String? = null) {
         stopGeneration()
-        val newSession = ChatSession(title = "New chat", notebook = notebook)
+        val targetNotebook = notebook ?: _uiState.value.activeNotebookFilter
+        val newSession = ChatSession(title = "New chat", notebook = targetNotebook)
         _uiState.update { st ->
+            // Drop other unused blank chats so history stays clean
             val kept = st.sessions.filter { it.messages.isNotEmpty() || it.isPinned }
             st.copy(
                 sessions = listOf(newSession) + kept,
@@ -392,7 +459,6 @@ class AeroViewModel : ViewModel() {
     fun deleteSession(context: Context, sessionId: String) {
         if (sessionId == _uiState.value.activeSessionId) stopGeneration()
         val toDelete = _uiState.value.sessions.firstOrNull { it.id == sessionId }
-        // Clean up saved images for deleted session's messages
         toDelete?.messages?.forEach { msg ->
             if (msg.attachmentType == "image" || msg.attachmentType == "camera") {
                 deleteImageFile(context, msg.id)
@@ -409,7 +475,6 @@ class AeroViewModel : ViewModel() {
 
     fun clearAllHistory(context: Context) {
         stopGeneration()
-        // Remove all saved chat images
         viewModelScope.launch(Dispatchers.IO) {
             runCatching {
                 val dir = File(context.filesDir, IMAGE_DIR_NAME)
@@ -439,8 +504,7 @@ class AeroViewModel : ViewModel() {
         val builder = LlmInference.LlmInferenceOptions.builder()
             .setModelPath(modelPath)
             .setMaxTokens(1024)
-        // Prefer the new LiteRT CPU path. Older MediaPipe builds don't have setPreferredBackend,
-        // so we call it through reflection and ignore failures.
+        // Use the new LiteRT CPU path via reflection so older MediaPipe builds don't break compilation
         try {
             val backendClass = Class.forName("com.google.mediapipe.tasks.genai.llminference.LlmInference\$Backend")
             val cpuEnum = backendClass.enumConstants?.firstOrNull { (it as? Enum<*>)?.name == "CPU" }
@@ -449,7 +513,7 @@ class AeroViewModel : ViewModel() {
                 setPreferred.invoke(builder, cpuEnum)
             }
         } catch (_: Throwable) {
-            // Older MediaPipe version - use default backend
+            // Older MediaPipe version - fallback to default backend
         }
         return builder.build()
     }
@@ -551,8 +615,11 @@ class AeroViewModel : ViewModel() {
                 } else {
                     session.title
                 }
+                // If a notebook filter is active and this chat has none, assign it automatically
+                val assignedNotebook = session.notebook ?: st.activeNotebookFilter
                 session.copy(
                     title = newTitle,
+                    notebook = assignedNotebook,
                     messages = baseMsgs + userMsg + assistantPlaceholder,
                     updatedAt = System.currentTimeMillis(),
                 )
@@ -670,7 +737,7 @@ class AeroViewModel : ViewModel() {
                     if (s.id != sessionId) s else s.copy(
                         updatedAt = System.currentTimeMillis(),
                         messages = s.messages.map { m ->
-                            if (m.id == messageId) m.copy(text = if (isError) "" else text) else m
+                            if (m.id == messageId) m.copy(text = text) else m
                         }
                     )
                 }
@@ -994,11 +1061,24 @@ fun AeroAppRoot(vm: AeroViewModel = viewModel()) {
     }
 
     val speechLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { res ->
+        vm.setListening(false)
         if (res.resultCode == Activity.RESULT_OK) {
             val spoken = res.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull()
             if (!spoken.isNullOrBlank()) {
                 inputText = if (inputText.isBlank()) spoken else "$inputText $spoken"
             }
+        }
+    }
+
+    fun launchVoiceInput() {
+        vm.setListening(true)
+        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+        }
+        val launched = runCatching { speechLauncher.launch(intent) }.isSuccess
+        if (!launched) {
+            vm.setListening(false)
+            Toast.makeText(context, "Voice input is not available on this device", Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -1021,9 +1101,18 @@ fun AeroAppRoot(vm: AeroViewModel = viewModel()) {
                 onSelectTab = { vm.setDrawerTab(it) },
                 onSearchChange = { vm.setSearchQuery(it) },
                 onSelectNotebook = { vm.setNotebookFilter(it) },
-                onAddNotebook = { vm.addNotebook(context, it) },
+                onAddNotebook = {
+                    if (it.isBlank()) {
+                        Toast.makeText(context, "Enter a notebook name", Toast.LENGTH_SHORT).show()
+                    } else {
+                        vm.addNotebook(context, it)
+                    }
+                },
                 onSelectSession = { vm.selectSession(context, it) },
                 onTogglePin = { vm.togglePinSession(context, it) },
+                onMoveSessionToNotebook = { sessionId, nb ->
+                    vm.setSessionNotebook(context, sessionId, nb)
+                },
                 onOpenSettings = {
                     vm.openDrawer(false)
                     vm.openHistorySettings(true)
@@ -1306,12 +1395,7 @@ fun AeroAppRoot(vm: AeroViewModel = viewModel()) {
                         isGenerating = state.isGenerating,
                         focusRequester = inputFocus,
                         onPlusClick = { showAttachMenu = !showAttachMenu },
-                        onMicClick = {
-                            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-                                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                            }
-                            runCatching { speechLauncher.launch(intent) }
-                        },
+                        onMicClick = { launchVoiceInput() },
                         onSendOrVoiceClick = {
                             if (inputText.isNotBlank() || pendingAttachmentName != null) {
                                 val targetEdit = editingTargetId
@@ -1351,36 +1435,12 @@ fun AeroAppRoot(vm: AeroViewModel = viewModel()) {
                             .padding(horizontal = 24.dp),
                         contentAlignment = Alignment.Center,
                     ) {
-                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            Box(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(40.dp))
-                                    .background(
-                                        Brush.linearGradient(
-                                            colors = listOf(
-                                                Color(0xFF1D6BFF),
-                                                Color(0xFF6C8CFF),
-                                                Color(0xFF9FB4FF),
-                                            )
-                                        )
-                                    )
-                                    .padding(horizontal = 40.dp, vertical = 20.dp),
-                            ) {
-                                Text(
-                                    text = "Hello",
-                                    fontSize = 42.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = Color.White,
-                                    letterSpacing = 1.sp,
-                                )
-                            }
-                            Spacer(Modifier.height(20.dp))
-                            Text(
-                                text = "How can I help you today?",
-                                fontSize = 15.sp,
-                                color = Color(0xFF6B7280),
-                            )
-                        }
+                        ChatGptVoiceOrb(
+                            isActive = state.isListening || state.isSpeaking || state.isGenerating,
+                            isListening = state.isListening,
+                            isSpeaking = state.isSpeaking,
+                            onClick = { launchVoiceInput() },
+                        )
                     }
                 } else {
                     LazyColumn(
@@ -1442,6 +1502,191 @@ fun AeroAppRoot(vm: AeroViewModel = viewModel()) {
                 },
             )
         }
+    }
+}
+
+@Composable
+fun ChatGptVoiceOrb(
+    isActive: Boolean,
+    isListening: Boolean,
+    isSpeaking: Boolean,
+    onClick: () -> Unit,
+) {
+    val transition = rememberInfiniteTransition(label = "orb_anim")
+    val pulse by transition.animateFloat(
+        initialValue = 0.94f,
+        targetValue = 1.06f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(
+                durationMillis = if (isActive) 900 else 2400,
+                easing = FastOutSlowInEasing,
+            ),
+            repeatMode = RepeatMode.Reverse,
+        ),
+        label = "orb_pulse",
+    )
+    val swirl by transition.animateFloat(
+        initialValue = 0f,
+        targetValue = 360f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(
+                durationMillis = if (isActive) 3200 else 9000,
+                easing = FastOutSlowInEasing,
+            ),
+            repeatMode = RepeatMode.Restart,
+        ),
+        label = "orb_swirl",
+    )
+    val ringPulse by transition.animateFloat(
+        initialValue = 1f,
+        targetValue = 1.32f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1400, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Restart,
+        ),
+        label = "orb_ring",
+    )
+
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        modifier = Modifier.clickable(onClick = onClick),
+    ) {
+        Box(
+            modifier = Modifier
+                .size(210.dp)
+                .padding(12.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                val w = size.width
+                val h = size.height
+                val center = Offset(w / 2f, h / 2f)
+                val baseRadius = w * 0.42f * pulse
+
+                // Outer glow halo
+                drawCircle(
+                    brush = Brush.radialGradient(
+                        colors = listOf(
+                            Color(0x552563EB),
+                            Color(0x221D6BFF),
+                            Color.Transparent,
+                        ),
+                        center = center,
+                        radius = baseRadius * 1.45f,
+                    ),
+                    radius = baseRadius * 1.45f,
+                    center = center,
+                )
+
+                // Expanding ring when listening / speaking / generating
+                if (isActive) {
+                    drawCircle(
+                        color = Color(0x441D6BFF),
+                        radius = baseRadius * ringPulse,
+                        center = center,
+                        style = Stroke(width = 3.dp.toPx()),
+                    )
+                }
+
+                // Main sphere gradient
+                drawCircle(
+                    brush = Brush.radialGradient(
+                        colors = listOf(
+                            Color(0xFF60A5FA),
+                            Color(0xFF1D6BFF),
+                            Color(0xFF1E40AF),
+                        ),
+                        center = Offset(center.x - baseRadius * 0.25f, center.y - baseRadius * 0.3f),
+                        radius = baseRadius * 1.5f,
+                    ),
+                    radius = baseRadius,
+                    center = center,
+                )
+
+                // Swirling white/soft-blue cloud layers (ChatGPT-like swirl)
+                rotate(degrees = swirl, pivot = center) {
+                    drawCircle(
+                        color = Color(0x55FFFFFF),
+                        radius = baseRadius * 0.55f,
+                        center = Offset(
+                            center.x + cos(0.6f).toFloat() * baseRadius * 0.35f,
+                            center.y + sin(0.6f).toFloat() * baseRadius * 0.18f,
+                        ),
+                    )
+                    drawCircle(
+                        color = Color(0x44DBEAFE),
+                        radius = baseRadius * 0.48f,
+                        center = Offset(
+                            center.x - cos(0.4f).toFloat() * baseRadius * 0.42f,
+                            center.y + sin(0.4f).toFloat() * baseRadius * 0.25f,
+                        ),
+                    )
+                    drawCircle(
+                        color = Color(0x66E0F2FE),
+                        radius = baseRadius * 0.36f,
+                        center = Offset(
+                            center.x + cos(PI * 0.9).toFloat() * baseRadius * 0.38f,
+                            center.y - sin(PI * 0.4).toFloat() * baseRadius * 0.22f,
+                        ),
+                    )
+                    // Soft white crescent highlight
+                    drawCircle(
+                        color = Color(0x88FFFFFF),
+                        radius = baseRadius * 0.22f,
+                        center = Offset(
+                            center.x + baseRadius * 0.34f,
+                            center.y - baseRadius * 0.32f,
+                        ),
+                    )
+                }
+
+                // Subtle glass rim
+                drawCircle(
+                    color = Color(0x66FFFFFF),
+                    radius = baseRadius,
+                    center = center,
+                    style = Stroke(width = 2.dp.toPx()),
+                )
+            }
+
+            // Stylish "Hello" centered inside the orb
+            Text(
+                text = "Hello",
+                fontSize = 42.sp,
+                fontWeight = FontWeight.Bold,
+                color = Color.White,
+                letterSpacing = 1.sp,
+                style = TextStyle(
+                    shadow = Shadow(
+                        color = Color(0x55000000),
+                        offset = Offset(0f, 4f),
+                        blurRadius = 12f,
+                    )
+                ),
+            )
+        }
+
+        Spacer(Modifier.height(14.dp))
+
+        val statusText = when {
+            isListening -> "Listening..."
+            isSpeaking -> "Speaking..."
+            else -> "How can I help you today?"
+        }
+        Text(
+            text = statusText,
+            fontSize = 16.sp,
+            fontWeight = FontWeight.Medium,
+            color = Color(0xFF111318),
+        )
+
+        Spacer(Modifier.height(6.dp))
+
+        Text(
+            text = "Tap the orb or mic to speak, or type below",
+            fontSize = 12.sp,
+            color = Color(0xFF6B7280),
+        )
     }
 }
 
@@ -1735,6 +1980,7 @@ fun GeminiStyleDrawer(
     onAddNotebook: (String) -> Unit,
     onSelectSession: (String) -> Unit,
     onTogglePin: (String) -> Unit,
+    onMoveSessionToNotebook: (String, String?) -> Unit,
     onOpenSettings: () -> Unit,
 ) {
     var newNotebookText by remember { mutableStateOf("") }
@@ -1811,8 +2057,12 @@ fun GeminiStyleDrawer(
                     modifier = Modifier.weight(1f),
                 )
                 IconButton(onClick = {
-                    onAddNotebook(newNotebookText)
-                    newNotebookText = ""
+                    if (newNotebookText.isNotBlank()) {
+                        onAddNotebook(newNotebookText)
+                        newNotebookText = ""
+                    } else {
+                        onAddNotebook("")
+                    }
                 }) {
                     Icon(Icons.Default.Add, "Add notebook")
                 }
@@ -1820,37 +2070,98 @@ fun GeminiStyleDrawer(
 
             Spacer(Modifier.height(8.dp))
             Text("Recent", fontWeight = FontWeight.SemiBold, fontSize = 13.sp, color = Color(0xFF475569))
-            LazyColumn(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                items(filteredSessions, key = { it.id }) { session ->
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(if (session.id == state.activeSessionId) Color(0xFFEFF6FF) else Color.Transparent)
-                            .clickable { onSelectSession(session.id) }
-                            .padding(horizontal = 10.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(
-                            text = session.title,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            fontSize = 13.sp,
-                            modifier = Modifier.weight(1f),
-                        )
-                        IconButton(
-                            onClick = { onTogglePin(session.id) },
-                            modifier = Modifier.size(28.dp),
+            if (filteredSessions.isEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .padding(vertical = 16.dp),
+                    contentAlignment = Alignment.TopStart,
+                ) {
+                    Text(
+                        text = if (state.activeNotebookFilter == null) {
+                            "No chats yet."
+                        } else {
+                            "No chats in \"${state.activeNotebookFilter}\" yet.\nTap New chat or move a chat here."
+                        },
+                        fontSize = 12.sp,
+                        color = Color(0xFF94A3B8),
+                    )
+                }
+            } else {
+                LazyColumn(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    items(filteredSessions, key = { it.id }) { session ->
+                        var showNbMenu by remember(session.id) { mutableStateOf(false) }
+                        val isSelected = session.id == state.activeSessionId
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(if (isSelected) Color(0xFFEFF6FF) else Color.Transparent)
+                                .clickable { onSelectSession(session.id) }
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
                         ) {
-                            Icon(
-                                imageVector = if (session.isPinned) Icons.Filled.PushPin else Icons.Outlined.PushPin,
-                                contentDescription = "Pin chat",
-                                tint = if (session.isPinned) Color(0xFF1D6BFF) else Color(0xFF64748B),
-                                modifier = Modifier.size(16.dp),
-                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = session.title,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    fontSize = 13.sp,
+                                    fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                IconButton(
+                                    onClick = { onTogglePin(session.id) },
+                                    modifier = Modifier.size(28.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = if (session.isPinned) Icons.Filled.PushPin else Icons.Outlined.PushPin,
+                                        contentDescription = "Pin chat",
+                                        tint = if (session.isPinned) Color(0xFF1D6BFF) else Color(0xFF64748B),
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                }
+                            }
+                            Spacer(Modifier.height(2.dp))
+                            // Notebook badge - tap to move this chat to another notebook
+                            Box {
+                                Text(
+                                    text = session.notebook ?: "No notebook",
+                                    fontSize = 11.sp,
+                                    color = Color(0xFF1D6BFF),
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .clickable { showNbMenu = true }
+                                        .padding(horizontal = 4.dp, vertical = 2.dp),
+                                )
+                                DropdownMenu(
+                                    expanded = showNbMenu,
+                                    onDismissRequest = { showNbMenu = false },
+                                    containerColor = Color.White,
+                                ) {
+                                    DropdownMenuItem(
+                                        text = { Text("Unassigned") },
+                                        onClick = {
+                                            showNbMenu = false
+                                            onMoveSessionToNotebook(session.id, null)
+                                        },
+                                    )
+                                    state.notebooks.forEach { nb ->
+                                        DropdownMenuItem(
+                                            text = { Text(nb) },
+                                            onClick = {
+                                                showNbMenu = false
+                                                onMoveSessionToNotebook(session.id, nb)
+                                            },
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -1929,7 +2240,8 @@ fun HistoryAndSettingsSheet(
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(s.title, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            Text("${s.messages.size} messages", fontSize = 11.sp, color = Color(0xFF64748B))
+                            val nbLabel = s.notebook?.let { " • $it" } ?: ""
+                            Text("${s.messages.size} messages$nbLabel", fontSize = 11.sp, color = Color(0xFF64748B))
                         }
                         IconButton(onClick = { onTogglePin(s.id) }) {
                             Icon(
@@ -2084,7 +2396,6 @@ private fun uriToBase64Jpeg(context: Context, uri: Uri): String? {
 private fun readTextPreview(context: Context, uri: Uri): String {
     return runCatching {
         val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return@runCatching ""
-        // Detect real PDF by magic bytes - text extraction from PDF needs a library we don't ship.
         if (bytes.size >= 4 &&
             bytes[0] == '%'.code.toByte() &&
             bytes[1] == 'P'.code.toByte() &&
