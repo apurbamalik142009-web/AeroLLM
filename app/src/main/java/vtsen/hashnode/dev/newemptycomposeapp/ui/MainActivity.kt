@@ -13,6 +13,7 @@ import android.net.Uri
 import android.os.Bundle
 import android.speech.RecognizerIntent
 import android.speech.tts.TextToSpeech
+import android.text.format.DateUtils
 import android.util.Base64
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -20,15 +21,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
@@ -47,20 +40,19 @@ import androidx.compose.material.icons.filled.*
 import androidx.compose.material.icons.outlined.PushPin
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
-import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Path
-import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.StrokeJoin
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -74,26 +66,39 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.google.mediapipe.tasks.genai.llminference.LlmInference
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.Response
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.IOException
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
+
+private const val DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
 
 data class ChatMessage(
     val id: String = UUID.randomUUID().toString(),
@@ -117,7 +122,7 @@ data class ChatSession(
 data class ApiConfig(
     val provider: String = "Gemini",
     val apiKey: String = "",
-    val modelName: String = "gemini-2.5-flash",
+    val modelName: String = DEFAULT_GEMINI_MODEL,
     val baseUrl: String = "https://generativelanguage.googleapis.com",
 )
 
@@ -154,6 +159,7 @@ class AeroViewModel : ViewModel() {
         .build()
 
     private var offlineEngine: LlmInference? = null
+    private val engineLock = Mutex()
     private var currentJob: Job? = null
     private var tts: TextToSpeech? = null
 
@@ -168,10 +174,16 @@ class AeroViewModel : ViewModel() {
         if (_uiState.value.sessions.isNotEmpty()) return
 
         val prefs = context.getSharedPreferences(prefsName, Context.MODE_PRIVATE)
+        val savedModel = prefs.getString("modelName", DEFAULT_GEMINI_MODEL) ?: DEFAULT_GEMINI_MODEL
         val config = ApiConfig(
             provider = prefs.getString("provider", "Gemini") ?: "Gemini",
             apiKey = prefs.getString("apiKey", "") ?: "",
-            modelName = prefs.getString("modelName", "gemini-2.5-flash") ?: "gemini-2.5-flash",
+            // Older builds saved a retired model name; migrate it to the current default.
+            modelName = if (savedModel == "gemini-2.5-flash" || savedModel == "gemini-3.5-flash-lite") {
+                DEFAULT_GEMINI_MODEL
+            } else {
+                savedModel
+            },
             baseUrl = prefs.getString("baseUrl", "https://generativelanguage.googleapis.com")
                 ?: "https://generativelanguage.googleapis.com",
         )
@@ -188,6 +200,10 @@ class AeroViewModel : ViewModel() {
         val activeId = prefs.getString("active_session_id", null)
             ?.takeIf { id -> initialSessions.any { it.id == id } }
             ?: initialSessions.first().id
+        val notebooks = runCatching {
+            val arr = JSONArray(prefs.getString("notebooks_json", null).orEmpty())
+            List(arr.length()) { arr.getString(it) }
+        }.getOrDefault(AeroUiState().notebooks)
 
         _uiState.value = AeroUiState(
             mode = mode,
@@ -196,6 +212,7 @@ class AeroViewModel : ViewModel() {
             offlineModelName = offlineName,
             sessions = initialSessions,
             activeSessionId = activeId,
+            notebooks = notebooks,
         )
         if (!offlinePath.isNullOrBlank()) {
             loadOfflineModel(context, Uri.parse(offlinePath), offlineName ?: "Model", silent = true)
@@ -215,6 +232,7 @@ class AeroViewModel : ViewModel() {
             .putString("offlineName", st.offlineModelName)
             .putString("active_session_id", st.activeSessionId)
             .putString("sessions_json", serializeSessions(st.sessions))
+            .putString("notebooks_json", JSONArray(st.notebooks).toString())
             .apply()
     }
 
@@ -275,14 +293,29 @@ class AeroViewModel : ViewModel() {
         persist(context)
     }
 
-    fun createNewChat(context: Context, notebook: String? = null) {
+    // Cancels the running reply and removes its still-empty bubble.
+    private fun stopGeneration() {
         currentJob?.cancel()
-        val newSession = ChatSession(title = "New chat", notebook = notebook)
-        _uiState.update {
-            it.copy(
-                sessions = listOf(newSession) + it.sessions,
-                activeSessionId = newSession.id,
+        currentJob = null
+        _uiState.update { st ->
+            st.copy(
                 isGenerating = false,
+                sessions = st.sessions.map { s ->
+                    s.copy(messages = s.messages.filterNot { it.role == "assistant" && it.text.isEmpty() })
+                },
+            )
+        }
+    }
+
+    fun createNewChat(context: Context, notebook: String? = null) {
+        stopGeneration()
+        val newSession = ChatSession(title = "New chat", notebook = notebook)
+        _uiState.update { st ->
+            // Unused blank chats are dropped so history doesn't fill up with "New chat" rows.
+            val kept = st.sessions.filter { it.messages.isNotEmpty() || it.isPinned }
+            st.copy(
+                sessions = listOf(newSession) + kept,
+                activeSessionId = newSession.id,
                 editingMessageId = null,
                 errorBanner = null,
                 showDrawer = false,
@@ -292,11 +325,10 @@ class AeroViewModel : ViewModel() {
     }
 
     fun selectSession(context: Context, sessionId: String) {
-        currentJob?.cancel()
+        if (sessionId != _uiState.value.activeSessionId) stopGeneration()
         _uiState.update {
             it.copy(
                 activeSessionId = sessionId,
-                isGenerating = false,
                 editingMessageId = null,
                 errorBanner = null,
                 showDrawer = false,
@@ -317,6 +349,7 @@ class AeroViewModel : ViewModel() {
     }
 
     fun deleteSession(context: Context, sessionId: String) {
+        if (sessionId == _uiState.value.activeSessionId) stopGeneration()
         _uiState.update { st ->
             val remaining = st.sessions.filterNot { it.id == sessionId }
             val safeSessions = if (remaining.isEmpty()) listOf(ChatSession(title = "New chat")) else remaining
@@ -327,6 +360,7 @@ class AeroViewModel : ViewModel() {
     }
 
     fun clearAllHistory(context: Context) {
+        stopGeneration()
         val fresh = ChatSession(title = "New chat")
         _uiState.update {
             it.copy(
@@ -351,17 +385,30 @@ class AeroViewModel : ViewModel() {
             try {
                 val localFile = File(context.filesDir, "models/$displayName")
                 localFile.parentFile?.mkdirs()
-                if (!localFile.exists() || localFile.length() == 0L) {
-                    context.contentResolver.openInputStream(uri)?.use { input ->
-                        localFile.outputStream().use { output -> input.copyTo(output) }
+                // A file the user picks is always copied again, through a temp file, so an old
+                // or half-copied model with the same name is never reused.
+                if (!silent || !localFile.exists() || localFile.length() == 0L) {
+                    val input = context.contentResolver.openInputStream(uri)
+                        ?: error("Cannot open the selected file")
+                    val tempFile = File.createTempFile("model_", ".tmp", localFile.parentFile)
+                    try {
+                        input.use { source ->
+                            tempFile.outputStream().use { output -> source.copyTo(output) }
+                        }
+                        if (!tempFile.renameTo(localFile)) error("Could not save the model file")
+                    } finally {
+                        tempFile.delete()
                     }
                 }
-                offlineEngine?.close()
                 val options = LlmInference.LlmInferenceOptions.builder()
                     .setModelPath(localFile.absolutePath)
                     .setMaxTokens(1024)
                     .build()
-                offlineEngine = LlmInference.createFromOptions(context.applicationContext, options)
+                engineLock.withLock {
+                    offlineEngine?.close()
+                    offlineEngine = null
+                    offlineEngine = LlmInference.createFromOptions(context.applicationContext, options)
+                }
 
                 withContext(Dispatchers.Main) {
                     _uiState.update {
@@ -378,10 +425,11 @@ class AeroViewModel : ViewModel() {
                 }
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) {
+                    val stillLoaded = offlineEngine != null
                     _uiState.update {
                         it.copy(
-                            offlineModelName = displayName,
-                            offlineModelPath = uri.toString(),
+                            offlineModelName = if (stillLoaded) it.offlineModelName else null,
+                            offlineModelPath = if (stillLoaded) it.offlineModelPath else null,
                             errorBanner = if (silent) null else "Model load note: ${e.message ?: "Unsupported format for MediaPipe"}",
                         )
                     }
@@ -403,7 +451,7 @@ class AeroViewModel : ViewModel() {
         val trimmed = promptText.trim()
         if (trimmed.isEmpty() && attachmentName == null) return
 
-        currentJob?.cancel()
+        stopGeneration()
         val stateSnapshot = _uiState.value
         val activeId = stateSnapshot.activeSessionId.ifEmpty { stateSnapshot.sessions.first().id }
 
@@ -448,22 +496,25 @@ class AeroViewModel : ViewModel() {
         currentJob = viewModelScope.launch(Dispatchers.IO) {
             val st = _uiState.value
             val fullPrompt = if (!pdfContext.isNullOrBlank()) {
-                "$trimmed\n\n[Attached Document: $attachmentName]\n$pdfContext"
+                "${userMsg.text}\n\n[Attached Document: $attachmentName]\n$pdfContext"
             } else {
-                trimmed
+                userMsg.text
             }
 
             if (st.mode == "OFFLINE") {
-                val engine = offlineEngine
-                if (engine == null) {
-                    val msg = "Offline BYOM: No compatible model loaded. Select a model file to run locally."
-                    finishAssistantMessage(context, activeId, assistantMsgId, msg, isError = true)
-                    return@launch
-                }
                 try {
-                    val response = engine.generateResponse(fullPrompt)
-                    streamSimulated(context, activeId, assistantMsgId, response)
+                    val response = engineLock.withLock { offlineEngine?.generateResponse(fullPrompt) }
+                    ensureActive()
+                    if (response == null) {
+                        val msg = "Offline BYOM: No compatible model loaded. Select a model file to run locally."
+                        finishAssistantMessage(context, activeId, assistantMsgId, msg, isError = true)
+                    } else {
+                        streamSimulated(context, activeId, assistantMsgId, response)
+                    }
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: Exception) {
+                    ensureActive() // a cancelled request must not show an error on the new chat
                     finishAssistantMessage(context, activeId, assistantMsgId, "Offline error: ${e.message}", isError = true)
                 }
                 return@launch
@@ -481,8 +532,12 @@ class AeroViewModel : ViewModel() {
                     "gemini" -> callGemini(cfg, fullPrompt, imageBase64)
                     else -> callOpenAiCompatible(cfg, fullPrompt, imageBase64)
                 }
+                ensureActive()
                 streamSimulated(context, activeId, assistantMsgId, reply)
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
+                ensureActive() // a cancelled request must not show an error on the new chat
                 finishAssistantMessage(context, activeId, assistantMsgId, "Error: ${e.message ?: "Request failed"}", isError = true)
             }
         }
@@ -496,13 +551,20 @@ class AeroViewModel : ViewModel() {
     ) {
         val chunkSize = 18
         var index = 0
-        while (index < fullText.length) {
-            index = (index + chunkSize).coerceAtMost(fullText.length)
-            val partial = fullText.substring(0, index)
-            withContext(Dispatchers.Main) {
-                updateAssistantText(sessionId, messageId, partial)
+        try {
+            while (index < fullText.length) {
+                index = (index + chunkSize).coerceAtMost(fullText.length)
+                val partial = fullText.substring(0, index)
+                withContext(Dispatchers.Main) {
+                    updateAssistantText(sessionId, messageId, partial)
+                }
+                kotlinx.coroutines.delay(14)
             }
-            kotlinx.coroutines.delay(14)
+        } catch (e: CancellationException) {
+            // The user moved on: keep the whole reply in that chat's history.
+            updateAssistantText(sessionId, messageId, fullText)
+            persist(context)
+            throw e
         }
         withContext(Dispatchers.Main) {
             finishAssistantMessage(context, sessionId, messageId, fullText, isError = false)
@@ -536,7 +598,10 @@ class AeroViewModel : ViewModel() {
                 sessions = st.sessions.map { s ->
                     if (s.id != sessionId) s else s.copy(
                         updatedAt = System.currentTimeMillis(),
-                        messages = s.messages.map { m -> if (m.id == messageId) m.copy(text = text) else m }
+                        messages = s.messages.map { m ->
+                            // On error the banner already shows the text; keep the bubble empty-looking.
+                            if (m.id == messageId) m.copy(text = if (isError) "" else text) else m
+                        }
                     )
                 }
             )
@@ -547,7 +612,30 @@ class AeroViewModel : ViewModel() {
         }
     }
 
-    private fun callGemini(cfg: ApiConfig, prompt: String, imageBase64: String?): String {
+    // --- Cancellable HTTP helpers -------------------------------------------------
+
+    private suspend fun executeCall(request: Request): String = suspendCancellableCoroutine { cont ->
+        val call: Call = client.newCall(request)
+        cont.invokeOnCancellation { runCatching { call.cancel() } }
+        call.enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                if (cont.isActive) cont.resumeWithException(e)
+            }
+
+            override fun onResponse(call: Call, response: Response) {
+                response.use { resp ->
+                    val raw = runCatching { resp.body?.string().orEmpty() }.getOrDefault("")
+                    if (!resp.isSuccessful) {
+                        if (cont.isActive) cont.resumeWithException(IOException("HTTP ${resp.code}: $raw"))
+                    } else {
+                        if (cont.isActive) cont.resume(raw)
+                    }
+                }
+            }
+        })
+    }
+
+    private suspend fun callGemini(cfg: ApiConfig, prompt: String, imageBase64: String?): String {
         val base = cfg.baseUrl.trimEnd('/')
         val url = "$base/v1beta/models/${cfg.modelName.trim()}:generateContent?key=${cfg.apiKey.trim()}"
         val parts = JSONArray().apply {
@@ -568,22 +656,19 @@ class AeroViewModel : ViewModel() {
             .url(url)
             .post(bodyJson.toString().toRequestBodyJson())
             .build()
-        client.newCall(req).execute().use { resp ->
-            val raw = resp.body?.string().orEmpty()
-            if (!resp.isSuccessful) error("HTTP ${resp.code}: $raw")
-            val json = JSONObject(raw)
-            val candidates = json.optJSONArray("candidates") ?: return raw
-            val content = candidates.optJSONObject(0)?.optJSONObject("content") ?: return raw
-            val resParts = content.optJSONArray("parts") ?: return raw
-            return buildString {
-                for (i in 0 until resParts.length()) {
-                    append(resParts.optJSONObject(i)?.optString("text").orEmpty())
-                }
-            }.ifBlank { raw }
-        }
+        val raw = executeCall(req)
+        val json = JSONObject(raw)
+        val candidates = json.optJSONArray("candidates") ?: return raw
+        val content = candidates.optJSONObject(0)?.optJSONObject("content") ?: return raw
+        val resParts = content.optJSONArray("parts") ?: return raw
+        return buildString {
+            for (i in 0 until resParts.length()) {
+                append(resParts.optJSONObject(i)?.optString("text").orEmpty())
+            }
+        }.ifBlank { raw }
     }
 
-    private fun callOpenAiCompatible(cfg: ApiConfig, prompt: String, imageBase64: String?): String {
+    private suspend fun callOpenAiCompatible(cfg: ApiConfig, prompt: String, imageBase64: String?): String {
         val base = cfg.baseUrl.trimEnd('/')
         val url = if (base.endsWith("/chat/completions")) base else "$base/chat/completions"
         val userContent: Any = if (!imageBase64.isNullOrBlank()) {
@@ -607,17 +692,14 @@ class AeroViewModel : ViewModel() {
             .addHeader("Authorization", "Bearer ${cfg.apiKey.trim()}")
             .post(bodyJson.toString().toRequestBodyJson())
             .build()
-        client.newCall(req).execute().use { resp ->
-            val raw = resp.body?.string().orEmpty()
-            if (!resp.isSuccessful) error("HTTP ${resp.code}: $raw")
-            val json = JSONObject(raw)
-            return json.optJSONArray("choices")
-                ?.optJSONObject(0)
-                ?.optJSONObject("message")
-                ?.optString("content")
-                .orEmpty()
-                .ifBlank { raw }
-        }
+        val raw = executeCall(req)
+        val json = JSONObject(raw)
+        return json.optJSONArray("choices")
+            ?.optJSONObject(0)
+            ?.optJSONObject("message")
+            ?.optString("content")
+            .orEmpty()
+            .ifBlank { raw }
     }
 
     private fun String.toRequestBodyJson() =
@@ -725,7 +807,40 @@ fun AeroAppRoot(vm: AeroViewModel = viewModel()) {
     var pendingAttachmentType by remember { mutableStateOf<String?>(null) }
     var pendingImageBase64 by remember { mutableStateOf<String?>(null) }
     var pendingPdfText by remember { mutableStateOf<String?>(null) }
-    var pendingCameraUri by remember { mutableStateOf<Uri?>(null) }
+    // Saveable: the activity can be recreated while the camera app is open.
+    var pendingCameraUri by rememberSaveable { mutableStateOf<Uri?>(null) }
+
+    val inputFocus = remember { FocusRequester() }
+    val keyboard = LocalSoftwareKeyboardController.current
+    var focusInputRequest by remember { mutableStateOf(0) }
+
+    LaunchedEffect(focusInputRequest) {
+        if (focusInputRequest > 0) {
+            kotlinx.coroutines.delay(250) // let the drawer finish closing
+            inputFocus.requestFocus()
+            keyboard?.show()
+        }
+    }
+
+    // Switching to another chat also leaves "edit message" mode.
+    LaunchedEffect(state.activeSessionId) {
+        if (editingTargetId != null) {
+            editingTargetId = null
+            inputText = ""
+        }
+    }
+
+    fun startNewChat() {
+        inputText = ""
+        editingTargetId = null
+        pendingAttachmentName = null
+        pendingAttachmentType = null
+        pendingImageBase64 = null
+        pendingPdfText = null
+        showAttachMenu = false
+        vm.createNewChat(context, state.activeNotebookFilter)
+        focusInputRequest++
+    }
 
     val listState = rememberLazyListState()
 
@@ -797,6 +912,10 @@ fun AeroAppRoot(vm: AeroViewModel = viewModel()) {
     LaunchedEffect(state.showDrawer) {
         if (state.showDrawer) drawerState.open() else drawerState.close()
     }
+    // Keep the state right after swipes and outside taps, so the menu button keeps working.
+    LaunchedEffect(drawerState.targetValue) {
+        vm.openDrawer(drawerState.targetValue == DrawerValue.Open)
+    }
 
     ModalNavigationDrawer(
         drawerState = drawerState,
@@ -805,7 +924,7 @@ fun AeroAppRoot(vm: AeroViewModel = viewModel()) {
             GeminiStyleDrawer(
                 state = state,
                 onDismiss = { vm.openDrawer(false) },
-                onNewChat = { vm.createNewChat(context, state.activeNotebookFilter) },
+                onNewChat = { startNewChat() },
                 onSelectTab = { vm.setDrawerTab(it) },
                 onSearchChange = { vm.setSearchQuery(it) },
                 onSelectNotebook = { vm.setNotebookFilter(it) },
@@ -838,7 +957,10 @@ fun AeroAppRoot(vm: AeroViewModel = viewModel()) {
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween,
                     ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
+                        Row(
+                            modifier = Modifier.weight(1f),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
                             GlassCircleButton(
                                 icon = Icons.Default.Menu,
                                 contentDescription = "Menu",
@@ -850,7 +972,7 @@ fun AeroAppRoot(vm: AeroViewModel = viewModel()) {
                                 label = "API Key",
                                 onClick = { vm.openApiSettings(true) },
                             )
-                            Spacer(Modifier.width(10.dp))
+                            Spacer(Modifier.width(8.dp))
                             Column {
                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                     val logoRes = context.resources.getIdentifier("aero_logo", "drawable", context.packageName)
@@ -870,6 +992,7 @@ fun AeroAppRoot(vm: AeroViewModel = viewModel()) {
                                         fontWeight = FontWeight.Bold,
                                         fontSize = 17.sp,
                                         color = Color(0xFF111318),
+                                        maxLines = 1,
                                     )
                                 }
                                 Text(
@@ -903,7 +1026,11 @@ fun AeroAppRoot(vm: AeroViewModel = viewModel()) {
 
                     Spacer(Modifier.height(10.dp))
 
-                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
                         ModeChip(
                             label = "Online BYOK",
                             selected = state.mode == "ONLINE",
@@ -913,6 +1040,13 @@ fun AeroAppRoot(vm: AeroViewModel = viewModel()) {
                             label = "Offline BYOM",
                             selected = state.mode == "OFFLINE",
                             onClick = { vm.setMode(context, "OFFLINE") },
+                        )
+                        Spacer(Modifier.weight(1f))
+                        GlassCircleButton(
+                            icon = Icons.Default.AddComment,
+                            contentDescription = "New Chat",
+                            tint = Color(0xFF1D6BFF),
+                            onClick = { startNewChat() },
                         )
                     }
 
@@ -1071,6 +1205,7 @@ fun AeroAppRoot(vm: AeroViewModel = viewModel()) {
                         value = inputText,
                         onValueChange = { inputText = it },
                         isGenerating = state.isGenerating,
+                        focusRequester = inputFocus,
                         onPlusClick = { showAttachMenu = !showAttachMenu },
                         onMicClick = {
                             val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
@@ -1112,10 +1247,34 @@ fun AeroAppRoot(vm: AeroViewModel = viewModel()) {
             ) {
                 if (activeSession.messages.isEmpty()) {
                     Box(
-                        modifier = Modifier.fillMaxSize(),
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(horizontal = 24.dp),
                         contentAlignment = Alignment.Center,
                     ) {
-                        AnimatedGlassHello()
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Text(
+                                text = "Hello",
+                                fontSize = 46.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = Color.Transparent,
+                                modifier = Modifier.background(
+                                    brush = Brush.linearGradient(
+                                        colors = listOf(
+                                            Color(0xFF1D6BFF),
+                                            Color(0xFF6C8CFF),
+                                            Color(0xFF9FB4FF),
+                                        )
+                                    ),
+                                ),
+                            )
+                            Spacer(Modifier.height(6.dp))
+                            Text(
+                                text = "How can I help you today?",
+                                fontSize = 14.sp,
+                                color = Color(0xFF6B7280),
+                            )
+                        }
                     }
                 } else {
                     LazyColumn(
@@ -1181,73 +1340,11 @@ fun AeroAppRoot(vm: AeroViewModel = viewModel()) {
 }
 
 @Composable
-fun AnimatedGlassHello() {
-    val transition = rememberInfiniteTransition(label = "hello_anim")
-    val drawProgress by transition.animateFloat(
-        initialValue = 0.35f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 2200, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Reverse,
-        ),
-        label = "stroke_progress",
-    )
-    val glowAlpha by transition.animateFloat(
-        initialValue = 0.65f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 1600, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Reverse,
-        ),
-        label = "glow_alpha",
-    )
-
-    Canvas(
-        modifier = Modifier
-            .fillMaxWidth(0.78f)
-            .height(140.dp)
-            .alpha(glowAlpha),
-    ) {
-        val w = size.width
-        val h = size.height
-        val strokeWidth = 11.dp.toPx()
-
-        val cursiveHello = Path().apply {
-            moveTo(w * 0.08f, h * 0.84f)
-            cubicTo(w * 0.16f, h * 0.52f, w * 0.23f, h * 0.14f, w * 0.26f, h * 0.16f)
-            cubicTo(w * 0.28f, h * 0.36f, w * 0.19f, h * 0.70f, w * 0.16f, h * 0.84f)
-            cubicTo(w * 0.22f, h * 0.55f, w * 0.33f, h * 0.52f, w * 0.33f, h * 0.82f)
-            cubicTo(w * 0.37f, h * 0.74f, w * 0.48f, h * 0.64f, w * 0.46f, h * 0.56f)
-            cubicTo(w * 0.40f, h * 0.54f, w * 0.35f, h * 0.74f, w * 0.45f, h * 0.83f)
-            cubicTo(w * 0.52f, h * 0.85f, w * 0.58f, h * 0.74f, w * 0.61f, h * 0.64f)
-            cubicTo(w * 0.67f, h * 0.42f, w * 0.71f, h * 0.16f, w * 0.72f, h * 0.18f)
-            cubicTo(w * 0.70f, h * 0.48f, w * 0.63f, h * 0.76f, w * 0.69f, h * 0.84f)
-            cubicTo(w * 0.76f, h * 0.55f, w * 0.82f, h * 0.18f, w * 0.83f, h * 0.20f)
-            cubicTo(w * 0.80f, h * 0.52f, w * 0.74f, h * 0.78f, w * 0.80f, h * 0.84f)
-            cubicTo(w * 0.86f, h * 0.85f, w * 0.94f, h * 0.74f, w * 0.91f, h * 0.60f)
-            cubicTo(w * 0.85f, h * 0.56f, w * 0.80f, h * 0.72f, w * 0.88f, h * 0.80f)
-            cubicTo(w * 0.94f, h * 0.82f, w * 0.98f, h * 0.73f, w * 0.99f, h * 0.70f)
-        }
-
-        val brush = Brush.linearGradient(
-            colors = listOf(Color(0xFF8FA2B7), Color(0xFFD8E4F2), Color(0xFF475569)),
-            start = Offset(0f, 0f),
-            end = Offset(w, h),
-        )
-        drawPath(
-            path = cursiveHello,
-            brush = brush,
-            style = Stroke(width = strokeWidth, cap = StrokeCap.Round, join = StrokeJoin.Round),
-            alpha = drawProgress.coerceIn(0.45f, 1f),
-        )
-    }
-}
-
-@Composable
 fun GlassInputPillBar(
     value: String,
     onValueChange: (String) -> Unit,
     isGenerating: Boolean,
+    focusRequester: FocusRequester,
     onPlusClick: () -> Unit,
     onMicClick: () -> Unit,
     onSendOrVoiceClick: () -> Unit,
@@ -1279,7 +1376,8 @@ fun GlassInputPillBar(
                 placeholder = { Text("Ask AeroLLM", color = Color(0xFF64748B), fontSize = 15.sp) },
                 modifier = Modifier
                     .weight(1f)
-                    .padding(horizontal = 4.dp),
+                    .padding(horizontal = 4.dp)
+                    .focusRequester(focusRequester),
                 colors = TextFieldDefaults.colors(
                     focusedContainerColor = Color.Transparent,
                     unfocusedContainerColor = Color.Transparent,
@@ -1428,7 +1526,8 @@ fun ChatBubbleWithMenu(
     var selectMode by remember { mutableStateOf(false) }
     val isUser = message.role == "user"
     val timeLabel = remember(message.timestamp) {
-        SimpleDateFormat("hh:mm a", Locale.US).format(Date(message.timestamp))
+        val pattern = if (DateUtils.isToday(message.timestamp)) "'Today', hh:mm a" else "dd MMM, hh:mm a"
+        SimpleDateFormat(pattern, Locale.US).format(Date(message.timestamp))
     }
 
     Box(
@@ -1487,7 +1586,7 @@ fun ChatBubbleWithMenu(
                 containerColor = Color.White,
             ) {
                 Text(
-                    text = "Today, $timeLabel",
+                    text = timeLabel,
                     fontSize = 11.sp,
                     color = Color(0xFF6B7280),
                     modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp),
@@ -1561,7 +1660,7 @@ fun GeminiStyleDrawer(
                 IconButton(onClick = onDismiss) { Icon(Icons.Default.Close, null) }
             }
 
-            DrawerItem(Icons.Default.Add, "New chat") { onNewChat() }
+            DrawerItem(Icons.Default.AddComment, "New chat") { onNewChat() }
             OutlinedTextField(
                 value = state.searchQuery,
                 onValueChange = onSearchChange,
@@ -1780,9 +1879,19 @@ fun UnchangedApiSettingsDialog(
                             selected = provider.equals(p, ignoreCase = true),
                             onClick = {
                                 provider = p
-                                if (p == "Gemini") {
-                                    modelName = "gemini-2.5-flash"
-                                    baseUrl = "https://generativelanguage.googleapis.com"
+                                when (p) {
+                                    "Gemini" -> {
+                                        modelName = DEFAULT_GEMINI_MODEL
+                                        baseUrl = "https://generativelanguage.googleapis.com"
+                                    }
+                                    "Groq" -> {
+                                        modelName = "openai/gpt-oss-20b"
+                                        baseUrl = "https://api.groq.com/openai/v1"
+                                    }
+                                    "Openrouter" -> {
+                                        modelName = "openrouter/auto"
+                                        baseUrl = "https://openrouter.ai/api/v1"
+                                    }
                                 }
                             },
                             label = { Text(p, maxLines = 1) },
@@ -1825,7 +1934,7 @@ fun UnchangedApiSettingsDialog(
                         ApiConfig(
                             provider = provider,
                             apiKey = apiKey.trim(),
-                            modelName = modelName.trim().ifBlank { "gemini-2.5-flash" },
+                            modelName = modelName.trim().ifBlank { DEFAULT_GEMINI_MODEL },
                             baseUrl = baseUrl.trim().ifBlank { "https://generativelanguage.googleapis.com" },
                         )
                     )
@@ -1853,7 +1962,13 @@ private fun queryFileName(context: Context, uri: Uri): String? {
 private fun uriToBase64Jpeg(context: Context, uri: Uri): String? {
     return runCatching {
         val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return null
-        val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return null
+        // Large photos are scaled down first, to avoid running out of memory and oversized requests.
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        var sample = 1
+        while (maxOf(bounds.outWidth, bounds.outHeight) / sample > 1600) sample *= 2
+        val options = BitmapFactory.Options().apply { inSampleSize = sample }
+        val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options) ?: return null
         val out = ByteArrayOutputStream()
         bmp.compress(Bitmap.CompressFormat.JPEG, 78, out)
         Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
@@ -1862,9 +1977,17 @@ private fun uriToBase64Jpeg(context: Context, uri: Uri): String? {
 
 private fun readTextPreview(context: Context, uri: Uri): String {
     return runCatching {
-        context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { reader ->
-            reader.readText().take(4000)
-        } ?: ""
+        // Read as bytes first and skip anything that is clearly binary (e.g. a real PDF file),
+        // so binary data never lands in the prompt as garbage text.
+        val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return ""
+        val head = bytes.take(1024)
+        val looksBinary = head.any { b ->
+            val c = b.toInt()
+            c == 0 || (c < 9 && c >= 1)
+        }
+        if (looksBinary) return ""
+        val text = String(bytes, Charsets.UTF_8)
+        text.take(4000)
     }.getOrDefault("")
 }
 
