@@ -22,6 +22,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
@@ -43,7 +44,6 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
@@ -102,11 +102,11 @@ private const val DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
 
 data class ChatMessage(
     val id: String = UUID.randomUUID().toString(),
-    val role: String, // "user" | "assistant"
+    val role: String,
     val text: String,
     val timestamp: Long = System.currentTimeMillis(),
     val attachmentName: String? = null,
-    val attachmentType: String? = null, // "image" | "pdf" | "camera"
+    val attachmentType: String? = null,
     val imageBase64: String? = null,
 )
 
@@ -127,7 +127,7 @@ data class ApiConfig(
 )
 
 data class AeroUiState(
-    val mode: String = "ONLINE", // "ONLINE" | "OFFLINE"
+    val mode: String = "ONLINE",
     val apiConfig: ApiConfig = ApiConfig(),
     val offlineModelPath: String? = null,
     val offlineModelName: String? = null,
@@ -141,7 +141,7 @@ data class AeroUiState(
     val showApiSettingsDialog: Boolean = false,
     val showHistorySettingsSheet: Boolean = false,
     val showDrawer: Boolean = false,
-    val selectedDrawerTab: String = "Chats", // "Chats" | "Images" | "Library"
+    val selectedDrawerTab: String = "Chats",
     val editingMessageId: String? = null,
     val errorBanner: String? = null,
     val streamTick: Int = 0,
@@ -178,8 +178,7 @@ class AeroViewModel : ViewModel() {
         val config = ApiConfig(
             provider = prefs.getString("provider", "Gemini") ?: "Gemini",
             apiKey = prefs.getString("apiKey", "") ?: "",
-            // Older builds saved a retired model name; migrate it to the current default.
-            modelName = if (savedModel == "gemini-2.5-flash" || savedModel == "gemini-3.5-flash-lite") {
+            modelName = if (savedModel == "gemini-3.5-flash-lite" || savedModel == "gemini-2.5-flash") {
                 DEFAULT_GEMINI_MODEL
             } else {
                 savedModel
@@ -293,7 +292,6 @@ class AeroViewModel : ViewModel() {
         persist(context)
     }
 
-    // Cancels the running reply and removes its still-empty bubble.
     private fun stopGeneration() {
         currentJob?.cancel()
         currentJob = null
@@ -311,7 +309,6 @@ class AeroViewModel : ViewModel() {
         stopGeneration()
         val newSession = ChatSession(title = "New chat", notebook = notebook)
         _uiState.update { st ->
-            // Unused blank chats are dropped so history doesn't fill up with "New chat" rows.
             val kept = st.sessions.filter { it.messages.isNotEmpty() || it.isPinned }
             st.copy(
                 sessions = listOf(newSession) + kept,
@@ -385,8 +382,6 @@ class AeroViewModel : ViewModel() {
             try {
                 val localFile = File(context.filesDir, "models/$displayName")
                 localFile.parentFile?.mkdirs()
-                // A file the user picks is always copied again, through a temp file, so an old
-                // or half-copied model with the same name is never reused.
                 if (!silent || !localFile.exists() || localFile.length() == 0L) {
                     val input = context.contentResolver.openInputStream(uri)
                         ?: error("Cannot open the selected file")
@@ -395,7 +390,10 @@ class AeroViewModel : ViewModel() {
                         input.use { source ->
                             tempFile.outputStream().use { output -> source.copyTo(output) }
                         }
-                        if (!tempFile.renameTo(localFile)) error("Could not save the model file")
+                        if (!tempFile.renameTo(localFile)) {
+                            tempFile.copyTo(localFile, overwrite = true)
+                            tempFile.delete()
+                        }
                     } finally {
                         tempFile.delete()
                     }
@@ -514,7 +512,7 @@ class AeroViewModel : ViewModel() {
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    ensureActive() // a cancelled request must not show an error on the new chat
+                    ensureActive()
                     finishAssistantMessage(context, activeId, assistantMsgId, "Offline error: ${e.message}", isError = true)
                 }
                 return@launch
@@ -537,7 +535,7 @@ class AeroViewModel : ViewModel() {
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                ensureActive() // a cancelled request must not show an error on the new chat
+                ensureActive()
                 finishAssistantMessage(context, activeId, assistantMsgId, "Error: ${e.message ?: "Request failed"}", isError = true)
             }
         }
@@ -561,7 +559,6 @@ class AeroViewModel : ViewModel() {
                 kotlinx.coroutines.delay(14)
             }
         } catch (e: CancellationException) {
-            // The user moved on: keep the whole reply in that chat's history.
             updateAssistantText(sessionId, messageId, fullText)
             persist(context)
             throw e
@@ -599,7 +596,6 @@ class AeroViewModel : ViewModel() {
                     if (s.id != sessionId) s else s.copy(
                         updatedAt = System.currentTimeMillis(),
                         messages = s.messages.map { m ->
-                            // On error the banner already shows the text; keep the bubble empty-looking.
                             if (m.id == messageId) m.copy(text = if (isError) "" else text) else m
                         }
                     )
@@ -611,8 +607,6 @@ class AeroViewModel : ViewModel() {
             tts?.speak(text.take(1500), TextToSpeech.QUEUE_FLUSH, null, "aero_tts")
         }
     }
-
-    // --- Cancellable HTTP helpers -------------------------------------------------
 
     private suspend fun executeCall(request: Request): String = suspendCancellableCoroutine { cont ->
         val call: Call = client.newCall(request)
@@ -807,7 +801,6 @@ fun AeroAppRoot(vm: AeroViewModel = viewModel()) {
     var pendingAttachmentType by remember { mutableStateOf<String?>(null) }
     var pendingImageBase64 by remember { mutableStateOf<String?>(null) }
     var pendingPdfText by remember { mutableStateOf<String?>(null) }
-    // Saveable: the activity can be recreated while the camera app is open.
     var pendingCameraUri by rememberSaveable { mutableStateOf<Uri?>(null) }
 
     val inputFocus = remember { FocusRequester() }
@@ -816,13 +809,12 @@ fun AeroAppRoot(vm: AeroViewModel = viewModel()) {
 
     LaunchedEffect(focusInputRequest) {
         if (focusInputRequest > 0) {
-            kotlinx.coroutines.delay(250) // let the drawer finish closing
+            kotlinx.coroutines.delay(250)
             inputFocus.requestFocus()
             keyboard?.show()
         }
     }
 
-    // Switching to another chat also leaves "edit message" mode.
     LaunchedEffect(state.activeSessionId) {
         if (editingTargetId != null) {
             editingTargetId = null
@@ -912,7 +904,6 @@ fun AeroAppRoot(vm: AeroViewModel = viewModel()) {
     LaunchedEffect(state.showDrawer) {
         if (state.showDrawer) drawerState.open() else drawerState.close()
     }
-    // Keep the state right after swipes and outside taps, so the menu button keeps working.
     LaunchedEffect(drawerState.targetValue) {
         vm.openDrawer(drawerState.targetValue == DrawerValue.Open)
     }
@@ -1255,23 +1246,15 @@ fun AeroAppRoot(vm: AeroViewModel = viewModel()) {
                         Column(horizontalAlignment = Alignment.CenterHorizontally) {
                             Text(
                                 text = "Hello",
-                                fontSize = 46.sp,
+                                fontSize = 48.sp,
                                 fontWeight = FontWeight.Bold,
-                                color = Color.Transparent,
-                                modifier = Modifier.background(
-                                    brush = Brush.linearGradient(
-                                        colors = listOf(
-                                            Color(0xFF1D6BFF),
-                                            Color(0xFF6C8CFF),
-                                            Color(0xFF9FB4FF),
-                                        )
-                                    ),
-                                ),
+                                color = Color(0xFF1D6BFF),
+                                letterSpacing = (-1).sp,
                             )
-                            Spacer(Modifier.height(6.dp))
+                            Spacer(Modifier.height(8.dp))
                             Text(
                                 text = "How can I help you today?",
-                                fontSize = 14.sp,
+                                fontSize = 15.sp,
                                 color = Color(0xFF6B7280),
                             )
                         }
@@ -1961,14 +1944,14 @@ private fun queryFileName(context: Context, uri: Uri): String? {
 
 private fun uriToBase64Jpeg(context: Context, uri: Uri): String? {
     return runCatching {
-        val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return null
-        // Large photos are scaled down first, to avoid running out of memory and oversized requests.
+        val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return@runCatching null
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@runCatching null
         var sample = 1
         while (maxOf(bounds.outWidth, bounds.outHeight) / sample > 1600) sample *= 2
         val options = BitmapFactory.Options().apply { inSampleSize = sample }
-        val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options) ?: return null
+        val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options) ?: return@runCatching null
         val out = ByteArrayOutputStream()
         bmp.compress(Bitmap.CompressFormat.JPEG, 78, out)
         Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
@@ -1977,17 +1960,17 @@ private fun uriToBase64Jpeg(context: Context, uri: Uri): String? {
 
 private fun readTextPreview(context: Context, uri: Uri): String {
     return runCatching {
-        // Read as bytes first and skip anything that is clearly binary (e.g. a real PDF file),
-        // so binary data never lands in the prompt as garbage text.
-        val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return ""
+        val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return@runCatching ""
         val head = bytes.take(1024)
         val looksBinary = head.any { b ->
             val c = b.toInt()
-            c == 0 || (c < 9 && c >= 1)
+            c == 0 || (c in 1..8)
         }
-        if (looksBinary) return ""
-        val text = String(bytes, Charsets.UTF_8)
-        text.take(4000)
+        if (looksBinary) {
+            ""
+        } else {
+            String(bytes, Charsets.UTF_8).take(4000)
+        }
     }.getOrDefault("")
 }
 
