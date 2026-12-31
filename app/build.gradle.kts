@@ -58,8 +58,8 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.8.7")
     implementation(libs.androidx.activity.compose)
-    implementation(libs.bundles.compose.ui)
     implementation(platform("androidx.compose:compose-bom:2025.02.00"))
+    implementation(libs.bundles.compose.ui)
     implementation("androidx.compose.material:material-icons-extended")
     implementation(libs.accompanist.systemuicontroller)
     implementation(libs.androidx.splash.screen)
@@ -68,11 +68,3 @@ dependencies {
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
 }
-
-
-
-
-
-
-
-
