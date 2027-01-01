@@ -334,6 +334,7 @@ data class AeroUiState(
     val isGenerating: Boolean = false,
     val isListening: Boolean = false,
     val isSpeaking: Boolean = false,
+    val speakingMessageId: String? = null,
     val ttsEnabled: Boolean = false,
     val ttsLanguage: String = "en-US",
     val isDarkMode: Boolean = false,
@@ -368,34 +369,15 @@ class AeroViewModel : ViewModel() {
     private var offlineEngine: LlmInference? = null
     private val engineLock = Mutex()
     private var currentJob: Job? = null
+
+    // Robust TTS state
     private var tts: TextToSpeech? = null
+    private var ttsReady = false
+    private var ttsInitPending = false
+    private val ttsPendingActions = mutableListOf<() -> Unit>()
 
     fun initApp(context: Context) {
-        if (tts == null) {
-            tts = TextToSpeech(context.applicationContext) { status ->
-                if (status == TextToSpeech.SUCCESS) {
-                    applyTtsLanguage(_uiState.value.ttsLanguage)
-                    tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-                        override fun onStart(utteranceId: String?) {
-                            _uiState.update { it.copy(isSpeaking = true) }
-                        }
-
-                        override fun onDone(utteranceId: String?) {
-                            _uiState.update { it.copy(isSpeaking = false) }
-                        }
-
-                        @Deprecated("Deprecated in Java")
-                        override fun onError(utteranceId: String?) {
-                            _uiState.update { it.copy(isSpeaking = false) }
-                        }
-
-                        override fun onError(utteranceId: String?, errorCode: Int) {
-                            _uiState.update { it.copy(isSpeaking = false) }
-                        }
-                    })
-                }
-            }
-        }
+        ensureTtsInitialized(context.applicationContext)
         if (_uiState.value.sessions.isNotEmpty()) return
 
         val prefs = context.getSharedPreferences(prefsName, Context.MODE_PRIVATE)
@@ -504,13 +486,138 @@ class AeroViewModel : ViewModel() {
         }
     }
 
+    private fun ensureTtsInitialized(context: Context, onReady: (() -> Unit)? = null) {
+        if (ttsReady && tts != null) {
+            onReady?.invoke()
+            return
+        }
+        if (onReady != null) {
+            ttsPendingActions.add(onReady)
+        }
+        if (ttsInitPending) return
+        ttsInitPending = true
+        val appCtx = context.applicationContext
+        runCatching { tts?.shutdown() }
+        tts = TextToSpeech(appCtx) { status ->
+            ttsInitPending = false
+            if (status == TextToSpeech.SUCCESS) {
+                ttsReady = true
+                applyTtsLanguage(_uiState.value.ttsLanguage)
+                tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                    override fun onStart(utteranceId: String?) {
+                        _uiState.update { st ->
+                            val matches = utteranceId == null ||
+                                st.speakingMessageId == null ||
+                                st.speakingMessageId == utteranceId
+                            if (matches) st.copy(isSpeaking = true) else st
+                        }
+                    }
+
+                    override fun onDone(utteranceId: String?) {
+                        _uiState.update { st ->
+                            if (st.speakingMessageId == utteranceId || utteranceId == null) {
+                                st.copy(isSpeaking = false, speakingMessageId = null)
+                            } else st
+                        }
+                    }
+
+                    @Deprecated("Deprecated in Java")
+                    override fun onError(utteranceId: String?) {
+                        _uiState.update { st ->
+                            if (st.speakingMessageId == utteranceId || utteranceId == null) {
+                                st.copy(isSpeaking = false, speakingMessageId = null)
+                            } else st
+                        }
+                    }
+
+                    override fun onError(utteranceId: String?, errorCode: Int) {
+                        _uiState.update { st ->
+                            if (st.speakingMessageId == utteranceId || utteranceId == null) {
+                                st.copy(isSpeaking = false, speakingMessageId = null)
+                            } else st
+                        }
+                    }
+
+                    override fun onStop(utteranceId: String?, interrupted: Boolean) {
+                        _uiState.update { st ->
+                            if (st.speakingMessageId == utteranceId || utteranceId == null) {
+                                st.copy(isSpeaking = false, speakingMessageId = null)
+                            } else st
+                        }
+                    }
+                })
+                val actions = ttsPendingActions.toList()
+                ttsPendingActions.clear()
+                actions.forEach { it() }
+            } else {
+                ttsReady = false
+                ttsPendingActions.clear()
+            }
+        }
+    }
+
     private fun applyTtsLanguage(langTag: String) {
         val locale = when (langTag) {
             "bn-BD" -> Locale("bn", "BD")
             "hi-IN" -> Locale("hi", "IN")
             else -> Locale.US
         }
-        runCatching { tts?.language = locale }
+        val res = runCatching { tts?.setLanguage(locale) }.getOrNull()
+        if (res == TextToSpeech.LANG_MISSING_DATA || res == TextToSpeech.LANG_NOT_SUPPORTED) {
+            runCatching { tts?.setLanguage(Locale.US) }
+        }
+    }
+
+    private fun speakText(
+        context: Context,
+        text: String,
+        messageId: String? = null,
+        flush: Boolean = true,
+    ) {
+        val clean = text.trim()
+        if (clean.isEmpty()) return
+        val utteranceId = messageId ?: "aero_tts_${System.currentTimeMillis()}"
+        val appCtx = context.applicationContext
+        viewModelScope.launch(Dispatchers.Main) {
+            ensureTtsInitialized(appCtx) {
+                applyTtsLanguage(_uiState.value.ttsLanguage)
+                _uiState.update { it.copy(isSpeaking = true, speakingMessageId = messageId) }
+                val params = Bundle().apply {
+                    putString(TextToSpeech.Engine.KEY_PARAM_UTTERANCE_ID, utteranceId)
+                }
+                val maxLen = TextToSpeech.getMaxSpeechInputLength().coerceAtLeast(1000)
+                val chunk = if (clean.length > maxLen) clean.substring(0, maxLen - 1) else clean
+                val status = tts?.speak(
+                    chunk,
+                    if (flush) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD,
+                    params,
+                    utteranceId
+                )
+                if (status == TextToSpeech.ERROR) {
+                    ttsReady = false
+                    _uiState.update { it.copy(isSpeaking = false, speakingMessageId = null) }
+                }
+            }
+        }
+    }
+
+    fun speakMessage(context: Context, messageId: String, text: String) {
+        if (_uiState.value.isSpeaking && _uiState.value.speakingMessageId == messageId) {
+            stopSpeaking()
+        } else {
+            speakText(context, text, messageId = messageId, flush = true)
+        }
+    }
+
+    fun stopSpeaking() {
+        _uiState.update { it.copy(isSpeaking = false, speakingMessageId = null) }
+        viewModelScope.launch(Dispatchers.Main) {
+            runCatching { tts?.stop() }
+        }
+    }
+
+    fun stopTts() {
+        stopSpeaking()
     }
 
     fun setListening(listening: Boolean) {
@@ -524,7 +631,9 @@ class AeroViewModel : ViewModel() {
 
     fun setTtsLanguage(context: Context, langTag: String) {
         _uiState.update { it.copy(ttsLanguage = langTag) }
-        applyTtsLanguage(langTag)
+        ensureTtsInitialized(context.applicationContext) {
+            applyTtsLanguage(langTag)
+        }
         persist(context)
     }
 
@@ -534,12 +643,17 @@ class AeroViewModel : ViewModel() {
     }
 
     fun toggleVoiceConversation(context: Context) {
-        _uiState.update {
-            val next = !it.voiceConversationMode
-            it.copy(
-                voiceConversationMode = next,
-                ttsEnabled = if (next) true else it.ttsEnabled,
-            )
+        val next = !_uiState.value.voiceConversationMode
+        if (next) {
+            ensureTtsInitialized(context.applicationContext)
+            _uiState.update {
+                it.copy(
+                    voiceConversationMode = true,
+                    ttsEnabled = true,
+                )
+            }
+        } else {
+            _uiState.update { it.copy(voiceConversationMode = false) }
         }
         persist(context)
     }
@@ -587,19 +701,25 @@ class AeroViewModel : ViewModel() {
         persist(context)
     }
 
-    fun toggleTts() {
-        _uiState.update {
-            val next = !it.ttsEnabled
-            if (!next) {
-                tts?.stop()
-                it.copy(ttsEnabled = next, isSpeaking = false, voiceConversationMode = false)
-            } else it.copy(ttsEnabled = next)
+    fun toggleTts(context: Context) {
+        val currentlyEnabled = _uiState.value.ttsEnabled
+        if (currentlyEnabled) {
+            _uiState.update {
+                it.copy(
+                    ttsEnabled = false,
+                    voiceConversationMode = false,
+                    isSpeaking = false,
+                    speakingMessageId = null,
+                )
+            }
+            viewModelScope.launch(Dispatchers.Main) {
+                runCatching { tts?.stop() }
+            }
+        } else {
+            _uiState.update { it.copy(ttsEnabled = true) }
+            ensureTtsInitialized(context.applicationContext)
         }
-    }
-
-    fun stopTts() {
-        runCatching { tts?.stop() }
-        _uiState.update { it.copy(isSpeaking = false) }
+        persist(context)
     }
 
     fun cancelGeneration() {
@@ -652,7 +772,7 @@ class AeroViewModel : ViewModel() {
 
     fun createNewChat(context: Context, notebook: String? = null) {
         stopGeneration()
-        stopTts()
+        stopSpeaking()
         val targetNotebook = notebook ?: _uiState.value.activeNotebookFilter
         val newSession = ChatSession(title = "New chat", notebook = targetNotebook)
         _uiState.update { st ->
@@ -672,7 +792,7 @@ class AeroViewModel : ViewModel() {
     fun selectSession(context: Context, sessionId: String) {
         if (sessionId != _uiState.value.activeSessionId) {
             stopGeneration()
-            stopTts()
+            stopSpeaking()
         }
         _uiState.update {
             it.copy(
@@ -699,7 +819,7 @@ class AeroViewModel : ViewModel() {
     fun deleteSession(context: Context, sessionId: String) {
         if (sessionId == _uiState.value.activeSessionId) {
             stopGeneration()
-            stopTts()
+            stopSpeaking()
         }
         val toDelete = _uiState.value.sessions.firstOrNull { it.id == sessionId }
         toDelete?.messages?.forEach { msg ->
@@ -716,7 +836,7 @@ class AeroViewModel : ViewModel() {
 
     fun clearAllHistory(context: Context) {
         stopGeneration()
-        stopTts()
+        stopSpeaking()
         viewModelScope.launch(Dispatchers.IO) {
             runCatching {
                 val dir = File(context.filesDir, IMAGE_DIR_NAME)
@@ -739,7 +859,7 @@ class AeroViewModel : ViewModel() {
     fun cancelEditMessage() { _uiState.update { it.copy(editingMessageId = null) } }
 
     fun regenerateLastResponse(context: Context) {
-        stopTts()
+        stopSpeaking()
         val st = _uiState.value
         val active = st.sessions.firstOrNull { it.id == st.activeSessionId } ?: return
         val lastUser = active.messages.lastOrNull { it.role == "user" } ?: return
@@ -911,6 +1031,7 @@ class AeroViewModel : ViewModel() {
         if (trimmed.isEmpty() && attachmentName == null && combinedImages.isEmpty()) return
 
         stopGeneration()
+        stopSpeaking()
         val stateSnapshot = _uiState.value
         val activeId = stateSnapshot.activeSessionId.ifEmpty { stateSnapshot.sessions.first().id }
 
@@ -1047,7 +1168,7 @@ class AeroViewModel : ViewModel() {
         }
         persist(context)
         if (!isError && _uiState.value.ttsEnabled && text.isNotBlank()) {
-            tts?.speak(text.take(1500), TextToSpeech.QUEUE_FLUSH, null, "aero_tts")
+            speakText(context, text.take(3500), messageId = messageId, flush = true)
         }
     }
 
@@ -1272,7 +1393,12 @@ class AeroViewModel : ViewModel() {
 
     override fun onCleared() {
         super.onCleared()
-        tts?.shutdown()
+        runCatching {
+            tts?.stop()
+            tts?.shutdown()
+        }
+        tts = null
+        ttsReady = false
         offlineEngine?.close()
     }
 }
@@ -1469,7 +1595,7 @@ fun AeroAppRoot(vm: AeroViewModel = viewModel()) {
     }
 
     fun launchVoiceInput() {
-        vm.stopTts()
+        vm.stopSpeaking()
         vm.setListening(true)
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
@@ -1486,7 +1612,7 @@ fun AeroAppRoot(vm: AeroViewModel = viewModel()) {
     fun handleOrbTap() {
         when {
             state.isSpeaking -> {
-                vm.stopTts()
+                vm.stopSpeaking()
                 if (state.voiceConversationMode) {
                     launchVoiceInput()
                 }
@@ -1607,7 +1733,7 @@ fun AeroAppRoot(vm: AeroViewModel = viewModel()) {
                                     icon = if (state.ttsEnabled) Icons.Default.VolumeUp else Icons.Default.VolumeOff,
                                     contentDescription = "TTS",
                                     tint = if (state.ttsEnabled) colors.primary else colors.onBackground
-                                ) { vm.toggleTts() }
+                                ) { vm.toggleTts(context) }
                                 GlassCircleButton(Icons.Default.Settings, "Settings & History") {
                                     vm.openHistorySettings(true)
                                 }
@@ -1866,7 +1992,7 @@ fun AeroAppRoot(vm: AeroViewModel = viewModel()) {
                                     .clickable {
                                         when {
                                             state.isSpeaking -> {
-                                                vm.stopTts()
+                                                vm.stopSpeaking()
                                                 if (state.voiceConversationMode) launchVoiceInput()
                                             }
                                             state.isGenerating -> vm.cancelGeneration()
@@ -1931,7 +2057,7 @@ fun AeroAppRoot(vm: AeroViewModel = viewModel()) {
                                     inputText = ""; editingTargetId = null
                                     clearPendingAttachments()
                                     showAttachMenu = false
-                                } else vm.toggleTts()
+                                } else vm.toggleTts(context)
                             },
                         )
                     }
@@ -2050,11 +2176,15 @@ fun AeroAppRoot(vm: AeroViewModel = viewModel()) {
                                 items(activeSession.messages, key = { it.id }) { msg ->
                                     val safeMatchIdx = if (searchMatches.isEmpty()) -1 else currentMatchIndex.coerceIn(0, searchMatches.lastIndex)
                                     val isCurrentMatch = safeMatchIdx >= 0 && searchMatches[safeMatchIdx].second == msg.id
+                                    val isSpeakingThisMessage = state.isSpeaking && state.speakingMessageId == msg.id
                                     ChatBubbleWithMenu(
                                         message = msg,
                                         isLastAssistant = msg.id == activeSession.messages.lastOrNull()?.id && msg.role == "assistant",
                                         searchQuery = state.searchQuery,
                                         isCurrentMatch = isCurrentMatch,
+                                        isSpeakingThisMessage = isSpeakingThisMessage,
+                                        onSpeakMessage = { vm.speakMessage(context, msg.id, msg.text) },
+                                        onStopSpeaking = { vm.stopSpeaking() },
                                         onEditUserPrompt = {
                                             editingTargetId = msg.id; inputText = msg.text; vm.startEditMessage(msg.id)
                                             pendingImages = effectiveImages(msg)
@@ -2620,6 +2750,9 @@ fun ChatBubbleWithMenu(
     isLastAssistant: Boolean,
     searchQuery: String,
     isCurrentMatch: Boolean,
+    isSpeakingThisMessage: Boolean,
+    onSpeakMessage: () -> Unit,
+    onStopSpeaking: () -> Unit,
     onEditUserPrompt: () -> Unit,
     onShare: (String) -> Unit,
     onCopy: (String) -> Unit,
@@ -2688,24 +2821,57 @@ fun ChatBubbleWithMenu(
                     }
                 }
             }
-            if (isLastAssistant && !message.text.isNullOrBlank()) {
+
+            // Per-message TTS & Regenerate action row for assistant answers
+            if (!isUser && message.text.isNotBlank()) {
                 Spacer(Modifier.height(4.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
                     Surface(
-                        shape = RoundedCornerShape(10.dp), color = colors.surfaceVariant,
-                        modifier = Modifier.clickable { onRegenerate() }
+                        shape = RoundedCornerShape(10.dp),
+                        color = if (isSpeakingThisMessage) colors.primary else colors.surfaceVariant,
+                        modifier = Modifier.clickable {
+                            if (isSpeakingThisMessage) onStopSpeaking() else onSpeakMessage()
+                        }
                     ) {
                         Row(
                             modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Icon(Icons.Default.Refresh, null, modifier = Modifier.size(14.dp), tint = colors.primary)
+                            Icon(
+                                imageVector = if (isSpeakingThisMessage) Icons.Default.Stop else Icons.Default.VolumeUp,
+                                contentDescription = if (isSpeakingThisMessage) "Stop reading" else "Read aloud",
+                                modifier = Modifier.size(14.dp),
+                                tint = if (isSpeakingThisMessage) Color.White else colors.primary
+                            )
                             Spacer(Modifier.width(4.dp))
-                            Text("Regenerate", fontSize = 11.sp, color = colors.primary)
+                            Text(
+                                text = if (isSpeakingThisMessage) "Stop" else "Read aloud",
+                                fontSize = 11.sp,
+                                color = if (isSpeakingThisMessage) Color.White else colors.primary
+                            )
+                        }
+                    }
+                    if (isLastAssistant) {
+                        Surface(
+                            shape = RoundedCornerShape(10.dp), color = colors.surfaceVariant,
+                            modifier = Modifier.clickable { onRegenerate() }
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(Icons.Default.Refresh, null, modifier = Modifier.size(14.dp), tint = colors.primary)
+                                Spacer(Modifier.width(4.dp))
+                                Text("Regenerate", fontSize = 11.sp, color = colors.primary)
+                            }
                         }
                     }
                 }
             }
+
             DropdownMenu(
                 expanded = showMenu, onDismissRequest = { showMenu = false },
                 containerColor = colors.surface
@@ -2724,6 +2890,22 @@ fun ChatBubbleWithMenu(
                     leadingIcon = { Icon(Icons.Default.TextFields, null, tint = colors.onSurface) },
                     onClick = { showMenu = false; selectMode = true }
                 )
+                if (!isUser && message.text.isNotBlank()) {
+                    DropdownMenuItem(
+                        text = { Text(if (isSpeakingThisMessage) "Stop reading" else "Read aloud", color = colors.onSurface) },
+                        leadingIcon = {
+                            Icon(
+                                if (isSpeakingThisMessage) Icons.Default.Stop else Icons.Default.VolumeUp,
+                                null,
+                                tint = colors.onSurface
+                            )
+                        },
+                        onClick = {
+                            showMenu = false
+                            if (isSpeakingThisMessage) onStopSpeaking() else onSpeakMessage()
+                        }
+                    )
+                }
                 if (isUser) {
                     DropdownMenuItem(
                         text = { Text("Edit message", color = colors.onSurface) },
