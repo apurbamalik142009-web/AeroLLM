@@ -89,6 +89,10 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.google.mediapipe.tasks.genai.llminference.LlmInference
+import com.google.mlkit.nl.translate.TranslateLanguage
+import com.google.mlkit.nl.translate.Translation
+import com.google.mlkit.nl.translate.Translator
+import com.google.mlkit.nl.translate.TranslatorOptions
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -134,6 +138,7 @@ import kotlin.math.sin
 private const val DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
 private const val IMAGE_DIR_NAME = "chat_images"
 private const val MAX_IMAGES = 5
+private const val APP_DISPLAY_NAME = "Ayqoryn"
 
 // ---- Book Reading Theme Colors ---------------------------------------------
 
@@ -351,7 +356,76 @@ data class AeroUiState(
     val editingMessageId: String? = null,
     val errorBanner: String? = null,
     val streamTick: Int = 0,
+    // ---- Hybrid Translator state ----
+    val translationTargetLang: String = "bn", // "bn" | "en" | "hi"
+    val autoTranslateAssistant: Boolean = false,
+    val translatedTexts: Map<String, String> = emptyMap(), // messageId -> translated text
+    val translatingIds: Set<String> = emptySet(), // messageIds currently translating
+    val translationError: String? = null,
 )
+
+// ---- Hybrid Translator helper (ONLINE -> API, OFFLINE -> ML Kit) ----------
+
+object TranslationHelper {
+    // ML Kit language code mapping
+    fun mlKitCode(langTag: String): String = when (langTag.lowercase(Locale.ROOT)) {
+        "bn", "bn-bd" -> TranslateLanguage.BENGALI
+        "hi", "hi-in" -> TranslateLanguage.HINDI
+        "en", "en-us" -> TranslateLanguage.ENGLISH
+        "ur" -> TranslateLanguage.URDU
+        "ar" -> TranslateLanguage.ARABIC
+        "fr" -> TranslateLanguage.FRENCH
+        "es" -> TranslateLanguage.SPANISH
+        "de" -> TranslateLanguage.GERMAN
+        "zh" -> TranslateLanguage.CHINESE
+        "ja" -> TranslateLanguage.JAPANESE
+        else -> TranslateLanguage.ENGLISH
+    }
+
+    fun languageLabel(langTag: String): String = when (langTag.lowercase(Locale.ROOT)) {
+        "bn", "bn-bd" -> "Bangla"
+        "hi", "hi-in" -> "Hindi"
+        "en", "en-us" -> "English"
+        "ur" -> "Urdu"
+        "ar" -> "Arabic"
+        "fr" -> "French"
+        "es" -> "Spanish"
+        "de" -> "German"
+        "zh" -> "Chinese"
+        "ja" -> "Japanese"
+        else -> "English"
+    }
+
+    // Offline ML Kit translator (model download handled internally by ML Kit)
+    suspend fun translateOffline(text: String, targetLang: String): String {
+        val clean = text.trim()
+        if (clean.isEmpty()) return ""
+        val target = mlKitCode(targetLang)
+        return suspendCancellableCoroutine { cont ->
+            val options = TranslatorOptions.Builder()
+                .setSourceLanguage(TranslateLanguage.ENGLISH)
+                .setTargetLanguage(target)
+                .build()
+            val translator: Translator = Translation.getClient(options)
+            translator.downloadModelIfNeeded()
+                .addOnSuccessListener {
+                    translator.translate(clean)
+                        .addOnSuccessListener { translated ->
+                            translator.close()
+                            if (cont.isActive) cont.resume(translated)
+                        }
+                        .addOnFailureListener { e ->
+                            translator.close()
+                            if (cont.isActive) cont.resumeWithException(e)
+                        }
+                }
+                .addOnFailureListener { e ->
+                    translator.close()
+                    if (cont.isActive) cont.resumeWithException(e)
+                }
+        }
+    }
+}
 
 // ---- ViewModel -------------------------------------------------------------
 
@@ -411,10 +485,13 @@ class AeroViewModel : ViewModel() {
         val offlineName = prefs.getString("offlineName", null)
         val sessionsJson = prefs.getString("sessions_json", null)
         val loadedSessions = parseSessions(sessionsJson)
-        val initialSessions = if (loadedSessions.isEmpty()) listOf(ChatSession(title = "New chat")) else loadedSessions
-        val activeId = prefs.getString("active_session_id", null)
-            ?.takeIf { id -> initialSessions.any { it.id == id } }
-            ?: initialSessions.first().id
+
+        // ==== Reopen -> always start with a fresh New chat (ChatGPT-style) ====
+        val freshSession = ChatSession(title = "New chat")
+        val keptSessions = loadedSessions.filter { it.messages.isNotEmpty() || it.isPinned }
+        val initialSessions = listOf(freshSession) + keptSessions
+        val activeId = freshSession.id
+
         val notebooks = runCatching {
             val arr = JSONArray(prefs.getString("notebooks_json", null).orEmpty())
             val list = List(arr.length()) { arr.getString(it) }
@@ -425,6 +502,8 @@ class AeroViewModel : ViewModel() {
         val preset = prefs.getString("active_preset", "general") ?: "general"
         val voiceConv = prefs.getBoolean("voice_convo", false)
         val ttsOn = prefs.getBoolean("tts_enabled", false) || voiceConv
+        val transLang = prefs.getString("trans_lang", "bn") ?: "bn"
+        val autoTrans = prefs.getBoolean("auto_translate", false)
 
         _uiState.value = AeroUiState(
             mode = mode,
@@ -439,6 +518,8 @@ class AeroViewModel : ViewModel() {
             activePresetId = preset,
             voiceConversationMode = voiceConv,
             ttsEnabled = ttsOn,
+            translationTargetLang = transLang,
+            autoTranslateAssistant = autoTrans,
         )
 
         applyTtsLanguage(ttsLang)
@@ -662,6 +743,85 @@ class AeroViewModel : ViewModel() {
         _uiState.update { it.copy(showDownloadModelDialog = open) }
     }
 
+    // ---- Hybrid Translation API ----
+    fun setTranslationTargetLang(context: Context, lang: String) {
+        _uiState.update { it.copy(translationTargetLang = lang, translationError = null) }
+        persist(context)
+    }
+
+    fun setAutoTranslateAssistant(context: Context, enabled: Boolean) {
+        _uiState.update { it.copy(autoTranslateAssistant = enabled, translationError = null) }
+        persist(context)
+    }
+
+    fun clearTranslation(messageId: String) {
+        _uiState.update { st ->
+            st.copy(
+                translatedTexts = st.translatedTexts - messageId,
+                translatingIds = st.translatingIds - messageId,
+            )
+        }
+    }
+
+    fun translateMessage(context: Context, messageId: String, targetLangOverride: String? = null) {
+        val st = _uiState.value
+        val targetLang = targetLangOverride ?: st.translationTargetLang
+        val allMessages = st.sessions.flatMap { it.messages }
+        val msg = allMessages.firstOrNull { it.id == messageId } ?: return
+        val text = msg.text.trim()
+        if (text.isEmpty()) return
+
+        if (st.translatingIds.contains(messageId)) return
+        _uiState.update {
+            it.copy(
+                translatingIds = it.translatingIds + messageId,
+                translationError = null,
+            )
+        }
+
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val translated = if (st.mode == "OFFLINE") {
+                    TranslationHelper.translateOffline(text, targetLang)
+                } else {
+                    translateOnline(st.apiConfig, text, targetLang)
+                }
+                if (translated.isBlank()) throw IOException("Empty translation result")
+                withContext(Dispatchers.Main) {
+                    _uiState.update { s ->
+                        s.copy(
+                            translatedTexts = s.translatedTexts + (messageId to translated),
+                            translatingIds = s.translatingIds - messageId,
+                        )
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main) {
+                    _uiState.update { s ->
+                        s.copy(
+                            translatingIds = s.translatingIds - messageId,
+                            translationError = "Translation failed: ${e.message ?: "Unknown error"}",
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private suspend fun translateOnline(cfg: ApiConfig, text: String, targetLang: String): String {
+        val langLabel = TranslationHelper.languageLabel(targetLang)
+        val prompt = "Translate the following text to $langLabel. Output ONLY the translation, no explanations, no quotes:\n\n$text"
+        val sb = StringBuilder()
+        val onPartial: (String) -> Unit = { partial -> sb.setLength(0); sb.append(partial) }
+        when (cfg.provider.lowercase(Locale.ROOT)) {
+            "gemini" -> callGeminiStream(cfg, prompt, emptyList(), "") { onPartial(it) }
+            else -> callOpenAiStream(cfg, prompt, emptyList(), "") { onPartial(it) }
+        }
+        return sb.toString().trim()
+    }
+
     private fun persist(context: Context) {
         val st = _uiState.value
         viewModelScope.launch(Dispatchers.IO) {
@@ -685,7 +845,6 @@ class AeroViewModel : ViewModel() {
             .putString("baseUrl", st.apiConfig.baseUrl)
             .putString("offlinePath", st.offlineModelPath)
             .putString("offlineName", st.offlineModelName)
-            .putString("active_session_id", st.activeSessionId)
             .putString("sessions_json", serializeSessions(st.sessions))
             .putString("notebooks_json", JSONArray(st.notebooks).toString())
             .putBoolean("dark_mode", st.isDarkMode)
@@ -693,6 +852,8 @@ class AeroViewModel : ViewModel() {
             .putBoolean("tts_enabled", st.ttsEnabled)
             .putString("active_preset", st.activePresetId)
             .putBoolean("voice_convo", st.voiceConversationMode)
+            .putString("trans_lang", st.translationTargetLang)
+            .putBoolean("auto_translate", st.autoTranslateAssistant)
             .apply()
     }
 
@@ -850,6 +1011,8 @@ class AeroViewModel : ViewModel() {
                 activeSessionId = fresh.id,
                 errorBanner = null,
                 selectedDrawerTab = "Chats",
+                translatedTexts = emptyMap(),
+                translatingIds = emptySet(),
             )
         }
         persist(context)
@@ -1167,8 +1330,14 @@ class AeroViewModel : ViewModel() {
             )
         }
         persist(context)
-        if (!isError && _uiState.value.ttsEnabled && text.isNotBlank()) {
-            speakText(context, text.take(3500), messageId = messageId, flush = true)
+        if (!isError && text.isNotBlank()) {
+            if (_uiState.value.ttsEnabled) {
+                speakText(context, text.take(3500), messageId = messageId, flush = true)
+            }
+            // ==== Auto-translate assistant answer (Hybrid) ====
+            if (_uiState.value.autoTranslateAssistant) {
+                translateMessage(context, messageId)
+            }
         }
     }
 
@@ -1408,7 +1577,6 @@ private fun effectiveImages(msg: ChatMessage): List<String> {
     if (list.isEmpty() && !msg.imageBase64.isNullOrBlank()) list.add(msg.imageBase64)
     return list.distinct().take(MAX_IMAGES)
 }
-
 // ---- App root --------------------------------------------------------------
 
 class MainActivity : ComponentActivity() {
@@ -1703,14 +1871,14 @@ fun AeroAppRoot(vm: AeroViewModel = viewModel()) {
                                         if (logoRes != 0) {
                                             Image(
                                                 painter = painterResource(id = logoRes),
-                                                contentDescription = "AeroLLM Logo",
+                                                contentDescription = "Ayqoryn Logo",
                                                 modifier = Modifier.size(20.dp).clip(CircleShape),
                                                 contentScale = ContentScale.Crop
                                             )
                                             Spacer(Modifier.width(6.dp))
                                         }
                                         Text(
-                                            "AeroLLM",
+                                            "Ayqoryn",
                                             fontWeight = FontWeight.Bold,
                                             fontSize = 17.sp,
                                             color = colors.onBackground,
@@ -1729,11 +1897,8 @@ fun AeroAppRoot(vm: AeroViewModel = viewModel()) {
                                 }
                             }
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                GlassCircleButton(
-                                    icon = if (state.ttsEnabled) Icons.Default.VolumeUp else Icons.Default.VolumeOff,
-                                    contentDescription = "TTS",
-                                    tint = if (state.ttsEnabled) colors.primary else colors.onBackground
-                                ) { vm.toggleTts(context) }
+                                // NOTE: top-bar TTS (sound) button intentionally removed
+                                // (kept only per-message Read-aloud button below answers)
                                 GlassCircleButton(Icons.Default.Settings, "Settings & History") {
                                     vm.openHistorySettings(true)
                                 }
@@ -2177,14 +2342,22 @@ fun AeroAppRoot(vm: AeroViewModel = viewModel()) {
                                     val safeMatchIdx = if (searchMatches.isEmpty()) -1 else currentMatchIndex.coerceIn(0, searchMatches.lastIndex)
                                     val isCurrentMatch = safeMatchIdx >= 0 && searchMatches[safeMatchIdx].second == msg.id
                                     val isSpeakingThisMessage = state.isSpeaking && state.speakingMessageId == msg.id
+                                    val translated = state.translatedTexts[msg.id]
+                                    val isTranslating = state.translatingIds.contains(msg.id)
                                     ChatBubbleWithMenu(
                                         message = msg,
                                         isLastAssistant = msg.id == activeSession.messages.lastOrNull()?.id && msg.role == "assistant",
                                         searchQuery = state.searchQuery,
                                         isCurrentMatch = isCurrentMatch,
                                         isSpeakingThisMessage = isSpeakingThisMessage,
+                                        translatedText = translated,
+                                        isTranslating = isTranslating,
+                                        translationError = if (isTranslating) null else state.translationError,
+                                        translationTargetLabel = TranslationHelper.languageLabel(state.translationTargetLang),
                                         onSpeakMessage = { vm.speakMessage(context, msg.id, msg.text) },
                                         onStopSpeaking = { vm.stopSpeaking() },
+                                        onTranslate = { vm.translateMessage(context, msg.id) },
+                                        onClearTranslation = { vm.clearTranslation(msg.id) },
                                         onEditUserPrompt = {
                                             editingTargetId = msg.id; inputText = msg.text; vm.startEditMessage(msg.id)
                                             pendingImages = effectiveImages(msg)
@@ -2202,22 +2375,22 @@ fun AeroAppRoot(vm: AeroViewModel = viewModel()) {
                                         },
                                         onCopy = { text ->
                                             val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                            cm.setPrimaryClip(ClipData.newPlainText("AeroLLM", text))
+                                            cm.setPrimaryClip(ClipData.newPlainText("Ayqoryn", text))
                                             Toast.makeText(context, "Copied", Toast.LENGTH_SHORT).show()
                                         },
                                         onRegenerate = { vm.regenerateLastResponse(context) },
                                         onCopyFullChat = {
                                             val full = activeSession.messages.joinToString("\n\n") { m ->
-                                                val who = if (m.role == "user") "You" else "AeroLLM"
+                                                val who = if (m.role == "user") "You" else "Ayqoryn"
                                                 "$who: ${m.text}"
                                             }
                                             val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                            cm.setPrimaryClip(ClipData.newPlainText("AeroLLM chat", full))
+                                            cm.setPrimaryClip(ClipData.newPlainText("Ayqoryn chat", full))
                                             Toast.makeText(context, "Full chat copied", Toast.LENGTH_SHORT).show()
                                         },
                                         onShareFullChat = {
                                             val full = activeSession.messages.joinToString("\n\n") { m ->
-                                                val who = if (m.role == "user") "You" else "AeroLLM"
+                                                val who = if (m.role == "user") "You" else "Ayqoryn"
                                                 "$who: ${m.text}"
                                             }
                                             val si = Intent(Intent.ACTION_SEND).apply {
@@ -2270,6 +2443,8 @@ fun AeroAppRoot(vm: AeroViewModel = viewModel()) {
                 onSetMode = { vm.setMode(context, it) },
                 onSetPreset = { vm.setPreset(context, it) },
                 onOpenDownloadModel = { vm.openHistorySettings(false); vm.openDownloadModelDialog(true) },
+                onSetTranslationLang = { vm.setTranslationTargetLang(context, it) },
+                onToggleAutoTranslate = { vm.setAutoTranslateAssistant(context, it) },
             )
         }
     }
@@ -2556,7 +2731,7 @@ fun GlassInputPillBar(
             )
             TextField(
                 value = value, onValueChange = onValueChange,
-                placeholder = { Text("Ask AeroLLM", color = colors.onSurfaceVariant, fontSize = 15.sp) },
+                placeholder = { Text("Ask Ayqoryn", color = colors.onSurfaceVariant, fontSize = 15.sp) },
                 modifier = Modifier.weight(1f).padding(horizontal = 4.dp).focusRequester(focusRequester),
                 colors = TextFieldDefaults.colors(
                     focusedContainerColor = Color.Transparent,
@@ -2751,8 +2926,14 @@ fun ChatBubbleWithMenu(
     searchQuery: String,
     isCurrentMatch: Boolean,
     isSpeakingThisMessage: Boolean,
+    translatedText: String?,
+    isTranslating: Boolean,
+    translationError: String?,
+    translationTargetLabel: String,
     onSpeakMessage: () -> Unit,
     onStopSpeaking: () -> Unit,
+    onTranslate: () -> Unit,
+    onClearTranslation: () -> Unit,
     onEditUserPrompt: () -> Unit,
     onShare: (String) -> Unit,
     onCopy: (String) -> Unit,
@@ -2763,6 +2944,9 @@ fun ChatBubbleWithMenu(
     val colors = LocalAeroColors.current
     var showMenu by remember { mutableStateOf(false) }
     var selectMode by remember { mutableStateOf(false) }
+    var showTranslation by remember(message.id, translatedText) {
+        mutableStateOf(translatedText != null)
+    }
     val isUser = message.role == "user"
     val timeLabel = remember(message.timestamp) {
         val pattern = if (DateUtils.isToday(message.timestamp)) "'Today', hh:mm a" else "dd MMM, hh:mm a"
@@ -2822,13 +3006,96 @@ fun ChatBubbleWithMenu(
                 }
             }
 
-            // Per-message TTS & Regenerate action row for assistant answers
+            // Translated text card (shown below original bubble)
+            if (translatedText != null && showTranslation) {
+                Spacer(Modifier.height(4.dp))
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = colors.surfaceVariant,
+                    border = BorderStroke(1.dp, colors.primary.copy(alpha = 0.35f)),
+                    modifier = Modifier.widthIn(max = 320.dp)
+                ) {
+                    Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(
+                                    Icons.Default.Translate,
+                                    null,
+                                    tint = colors.primary,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Spacer(Modifier.width(5.dp))
+                                Text(
+                                    "Translated • $translationTargetLabel",
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = colors.primary
+                                )
+                            }
+                            Text(
+                                "Hide",
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = colors.onSurfaceVariant,
+                                modifier = Modifier.clickable { showTranslation = false }
+                            )
+                        }
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            parseSimpleMarkdown(translatedText, searchQuery, colors.highlightBg),
+                            style = TextStyle(
+                                fontFamily = FontFamily.Serif,
+                                fontSize = 14.sp,
+                                lineHeight = 21.sp,
+                                color = colors.onSurface,
+                            )
+                        )
+                    }
+                }
+            }
+
+            // If hidden but translation exists -> show tiny "Show translation" chip
+            if (translatedText != null && !showTranslation) {
+                Spacer(Modifier.height(4.dp))
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = colors.surfaceVariant,
+                    modifier = Modifier.clickable { showTranslation = true }
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(Icons.Default.Translate, null, modifier = Modifier.size(13.dp), tint = colors.primary)
+                        Spacer(Modifier.width(4.dp))
+                        Text("Show translation", fontSize = 11.sp, color = colors.primary)
+                    }
+                }
+            }
+
+            // Translation error (only for this bubble if error present & this is an assistant msg)
+            if (translationError != null && !isUser && !isTranslating && translatedText == null) {
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    translationError,
+                    fontSize = 10.sp,
+                    color = colors.danger,
+                    modifier = Modifier.widthIn(max = 320.dp)
+                )
+            }
+
+            // Per-message action row for assistant answers
             if (!isUser && message.text.isNotBlank()) {
                 Spacer(Modifier.height(4.dp))
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
+                    // ---- KEEP: Read aloud button below answer ----
                     Surface(
                         shape = RoundedCornerShape(10.dp),
                         color = if (isSpeakingThisMessage) colors.primary else colors.surfaceVariant,
@@ -2854,6 +3121,42 @@ fun ChatBubbleWithMenu(
                             )
                         }
                     }
+
+                    // ---- NEW: Translate button ----
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = if (translatedText != null) colors.primary.copy(alpha = 0.15f) else colors.surfaceVariant,
+                        modifier = Modifier.clickable {
+                            if (translatedText != null) {
+                                showTranslation = !showTranslation
+                            } else {
+                                onTranslate()
+                            }
+                        }
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Translate,
+                                contentDescription = "Translate",
+                                modifier = Modifier.size(14.dp),
+                                tint = colors.primary
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            Text(
+                                text = when {
+                                    isTranslating -> "Translating..."
+                                    translatedText != null -> if (showTranslation) "Hide translation" else "Show translation"
+                                    else -> "Translate"
+                                },
+                                fontSize = 11.sp,
+                                color = colors.primary
+                            )
+                        }
+                    }
+
                     if (isLastAssistant) {
                         Surface(
                             shape = RoundedCornerShape(10.dp), color = colors.surfaceVariant,
@@ -2905,6 +3208,34 @@ fun ChatBubbleWithMenu(
                             if (isSpeakingThisMessage) onStopSpeaking() else onSpeakMessage()
                         }
                     )
+                    DropdownMenuItem(
+                        text = {
+                            Text(
+                                when {
+                                    isTranslating -> "Translating..."
+                                    translatedText != null -> "Hide translation"
+                                    else -> "Translate"
+                                },
+                                color = colors.onSurface
+                            )
+                        },
+                        leadingIcon = { Icon(Icons.Default.Translate, null, tint = colors.onSurface) },
+                        onClick = {
+                            showMenu = false
+                            if (translatedText != null) {
+                                showTranslation = !showTranslation
+                            } else {
+                                onTranslate()
+                            }
+                        }
+                    )
+                    if (translatedText != null) {
+                        DropdownMenuItem(
+                            text = { Text("Remove translation", color = colors.onSurface) },
+                            leadingIcon = { Icon(Icons.Default.Close, null, tint = colors.onSurface) },
+                            onClick = { showMenu = false; onClearTranslation() }
+                        )
+                    }
                 }
                 if (isUser) {
                     DropdownMenuItem(
@@ -2980,7 +3311,7 @@ fun GeminiStyleDrawer(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text("AeroLLM", fontWeight = FontWeight.Bold, fontSize = 20.sp, color = colors.onBackground)
+                Text("Ayqoryn", fontWeight = FontWeight.Bold, fontSize = 20.sp, color = colors.onBackground)
                 IconButton(onClick = onDismiss) { Icon(Icons.Default.Close, null, tint = colors.onBackground) }
             }
 
@@ -3275,10 +3606,25 @@ fun HistoryAndSettingsSheet(
     onSetMode: (String) -> Unit,
     onSetPreset: (String) -> Unit,
     onOpenDownloadModel: () -> Unit,
+    onSetTranslationLang: (String) -> Unit,
+    onToggleAutoTranslate: (Boolean) -> Unit,
 ) {
     val colors = LocalAeroColors.current
     val totalMessages = state.sessions.sumOf { it.messages.size }
     val totalChats = state.sessions.size
+
+    val translationLangs = listOf(
+        "bn" to "Bangla",
+        "en" to "English",
+        "hi" to "Hindi",
+        "ur" to "Urdu",
+        "ar" to "Arabic",
+        "fr" to "French",
+        "es" to "Spanish",
+        "de" to "German",
+        "zh" to "Chinese",
+        "ja" to "Japanese",
+    )
 
     LazyColumn(
         modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
@@ -3402,6 +3748,40 @@ fun HistoryAndSettingsSheet(
                     Text("Hands-free auto-listen & auto-send after TTS", fontSize = 11.sp, color = colors.onSurfaceVariant)
                 }
                 Switch(checked = state.voiceConversationMode, onCheckedChange = { onToggleVoiceConversation() })
+            }
+        }
+
+        // ---- NEW: Hybrid Translation section ----
+        item {
+            Spacer(Modifier.height(4.dp))
+            Text("Translation", fontWeight = FontWeight.SemiBold, fontSize = 13.sp, color = colors.onSurfaceVariant)
+            Spacer(Modifier.height(4.dp))
+            Row(
+                modifier = Modifier.horizontalScroll(rememberScrollState()).padding(vertical = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                translationLangs.forEach { (code, label) ->
+                    FilterChip(
+                        selected = state.translationTargetLang.equals(code, ignoreCase = true),
+                        onClick = { onSetTranslationLang(code) },
+                        label = { Text(label, fontSize = 12.sp) }
+                    )
+                }
+            }
+            Spacer(Modifier.height(4.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Auto-translate answers", fontWeight = FontWeight.SemiBold, fontSize = 13.sp, color = colors.onBackground)
+                    Text(
+                        "Uses ${if (state.mode == "ONLINE") "API" else "ML Kit (offline)"} to translate every answer",
+                        fontSize = 11.sp, color = colors.onSurfaceVariant
+                    )
+                }
+                Switch(checked = state.autoTranslateAssistant, onCheckedChange = { onToggleAutoTranslate(it) })
             }
         }
 
