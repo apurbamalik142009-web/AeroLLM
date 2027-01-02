@@ -1,129 +1,112 @@
-/*
- * Copyright 2026 Vincent Tsen
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- * http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- */
 package vtsen.hashnode.dev.newemptycomposeapp.ui.theme
 
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.darkColorScheme
-import androidx.compose.material3.dynamicDarkColorScheme
-import androidx.compose.material3.dynamicLightColorScheme
+import androidx.compose.material3.Typography
 import androidx.compose.material3.lightColorScheme
+import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
-import androidx.compose.ui.platform.LocalContext
-import com.github.vinchamp77.buildutils.BuildExt
-import com.google.accompanist.systemuicontroller.rememberSystemUiController
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.sp
 
-private val LightColorScheme =
-    lightColorScheme(
-        primary = md_theme_light_primary,
-        onPrimary = md_theme_light_onPrimary,
-        primaryContainer = md_theme_light_primaryContainer,
-        onPrimaryContainer = md_theme_light_onPrimaryContainer,
-        secondary = md_theme_light_secondary,
-        onSecondary = md_theme_light_onSecondary,
-        secondaryContainer = md_theme_light_secondaryContainer,
-        onSecondaryContainer = md_theme_light_onSecondaryContainer,
-        tertiary = md_theme_light_tertiary,
-        onTertiary = md_theme_light_onTertiary,
-        tertiaryContainer = md_theme_light_tertiaryContainer,
-        onTertiaryContainer = md_theme_light_onTertiaryContainer,
-        error = md_theme_light_error,
-        onError = md_theme_light_onError,
-        errorContainer = md_theme_light_errorContainer,
-        onErrorContainer = md_theme_light_onErrorContainer,
-        outline = md_theme_light_outline,
-        background = md_theme_light_background,
-        onBackground = md_theme_light_onBackground,
-        surface = md_theme_light_surface,
-        onSurface = md_theme_light_onSurface,
-        surfaceVariant = md_theme_light_surfaceVariant,
-        onSurfaceVariant = md_theme_light_onSurfaceVariant,
-        inverseSurface = md_theme_light_inverseSurface,
-        inverseOnSurface = md_theme_light_inverseOnSurface,
-        inversePrimary = md_theme_light_inversePrimary,
-        surfaceTint = md_theme_light_surfaceTint,
-        outlineVariant = md_theme_light_outlineVariant,
-        scrim = md_theme_light_scrim,
-    )
+private val LightColors = lightColorScheme(
+    primary = Color(0xFF3B6EA5),
+    onPrimary = Color.White,
+    primaryContainer = Color(0xFFD6E4F5),
+    onPrimaryContainer = Color(0xFF1E3A5F),
+    secondary = Color(0xFF6B6259),
+    onSecondary = Color.White,
+    background = Color(0xFFF8F5EE),
+    onBackground = Color(0xFF2C2C2C),
+    surface = Color(0xFFFDFBF6),
+    onSurface = Color(0xFF2C2C2C),
+    surfaceVariant = Color(0xFFEFE8D8),
+    onSurfaceVariant = Color(0xFF6B6259),
+    outline = Color(0xFFD9CFBA),
+    error = Color(0xFFB91C1C),
+    onError = Color.White,
+    errorContainer = Color(0xFFFEE2E2),
+    onErrorContainer = Color(0xFF991B1B),
+)
 
-private val DarkColorScheme =
-    darkColorScheme(
-        primary = md_theme_dark_primary,
-        onPrimary = md_theme_dark_onPrimary,
-        primaryContainer = md_theme_dark_primaryContainer,
-        onPrimaryContainer = md_theme_dark_onPrimaryContainer,
-        secondary = md_theme_dark_secondary,
-        onSecondary = md_theme_dark_onSecondary,
-        secondaryContainer = md_theme_dark_secondaryContainer,
-        onSecondaryContainer = md_theme_dark_onSecondaryContainer,
-        tertiary = md_theme_dark_tertiary,
-        onTertiary = md_theme_dark_onTertiary,
-        tertiaryContainer = md_theme_dark_tertiaryContainer,
-        onTertiaryContainer = md_theme_dark_onTertiaryContainer,
-        error = md_theme_dark_error,
-        onError = md_theme_dark_onError,
-        errorContainer = md_theme_dark_errorContainer,
-        onErrorContainer = md_theme_dark_onErrorContainer,
-        outline = md_theme_dark_outline,
-        background = md_theme_dark_background,
-        onBackground = md_theme_dark_onBackground,
-        surface = md_theme_dark_surface,
-        onSurface = md_theme_dark_onSurface,
-        surfaceVariant = md_theme_dark_surfaceVariant,
-        onSurfaceVariant = md_theme_dark_onSurfaceVariant,
-        inverseSurface = md_theme_dark_inverseSurface,
-        inverseOnSurface = md_theme_dark_inverseOnSurface,
-        inversePrimary = md_theme_dark_inversePrimary,
-        surfaceTint = md_theme_dark_surfaceTint,
-        outlineVariant = md_theme_dark_outlineVariant,
-        scrim = md_theme_dark_scrim,
-    )
+private val DarkColors = darkColorScheme(
+    primary = Color(0xFFC9A87C),
+    onPrimary = Color(0xFF1A1612),
+    primaryContainer = Color(0xFF3A3228),
+    onPrimaryContainer = Color(0xFFE8DFCF),
+    secondary = Color(0xFFA89B87),
+    onSecondary = Color(0xFF1A1612),
+    background = Color(0xFF1A1612),
+    onBackground = Color(0xFFE8DFCF),
+    surface = Color(0xFF24201B),
+    onSurface = Color(0xFFE8DFCF),
+    surfaceVariant = Color(0xFF332D26),
+    onSurfaceVariant = Color(0xFFA89B87),
+    outline = Color(0xFF4A4034),
+    error = Color(0xFFF87171),
+    onError = Color(0xFF450A0A),
+    errorContainer = Color(0xFF450A0A),
+    onErrorContainer = Color(0xFFFCA5A5),
+)
+
+private val AyqorynTypography = Typography(
+    displayLarge = TextStyle(
+        fontFamily = FontFamily.Serif,
+        fontWeight = FontWeight.Bold,
+        fontSize = 42.sp,
+        lineHeight = 50.sp,
+    ),
+    headlineLarge = TextStyle(
+        fontFamily = FontFamily.Serif,
+        fontWeight = FontWeight.Bold,
+        fontSize = 28.sp,
+        lineHeight = 36.sp,
+    ),
+    titleLarge = TextStyle(
+        fontFamily = FontFamily.Serif,
+        fontWeight = FontWeight.SemiBold,
+        fontSize = 20.sp,
+        lineHeight = 28.sp,
+    ),
+    bodyLarge = TextStyle(
+        fontFamily = FontFamily.Serif,
+        fontWeight = FontWeight.Normal,
+        fontSize = 15.sp,
+        lineHeight = 22.sp,
+        letterSpacing = 0.2.sp,
+    ),
+    bodyMedium = TextStyle(
+        fontFamily = FontFamily.Serif,
+        fontWeight = FontWeight.Normal,
+        fontSize = 14.sp,
+        lineHeight = 20.sp,
+    ),
+    labelSmall = TextStyle(
+        fontFamily = FontFamily.SansSerif,
+        fontWeight = FontWeight.Medium,
+        fontSize = 11.sp,
+        lineHeight = 16.sp,
+    ),
+)
 
 @Composable
-fun NewEmptyComposeAppTheme(
-    darkTheme: Boolean = isSystemInDarkTheme(),
-    useSystemUIController: Boolean = true,
+fun AyqorynTheme(
+    darkTheme: Boolean = false,
     content: @Composable () -> Unit,
 ) {
-    val useDynamicColor = BuildExt.VERSION.isDynamicColorSupported()
-    val colorScheme =
-        when {
-            useDynamicColor -> {
-                val context = LocalContext.current
-                if (darkTheme) {
-                    dynamicDarkColorScheme(context)
-                } else {
-                    dynamicLightColorScheme(context)
-                }
-            }
-            darkTheme -> DarkColorScheme
-            else -> LightColorScheme
-        }
-
-    if (useSystemUIController) {
-        val systemUiController = rememberSystemUiController()
-        systemUiController.setSystemBarsColor(
-            color = colorScheme.primary,
-        )
-    }
-
     MaterialTheme(
-        colorScheme = colorScheme,
-        shapes = Shapes,
-        typography = Typography,
+        colorScheme = if (darkTheme) DarkColors else LightColors,
+        typography = AyqorynTypography,
         content = content,
     )
+}
+
+@Composable
+fun AeroLLMTheme(
+    darkTheme: Boolean = false,
+    content: @Composable () -> Unit,
+) {
+    AyqorynTheme(darkTheme = darkTheme, content = content)
 }
