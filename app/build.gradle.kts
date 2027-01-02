@@ -49,7 +49,6 @@ android {
     packaging {
         resources {
             excludes.add("/META-INF/{AL2.0,LGPL2.1}")
-            // MediaPipe + ML Kit একসাথে এলে duplicate license ফাইল crash প্রতিরোধ
             excludes.add("/META-INF/DEPENDENCIES")
             excludes.add("/META-INF/LICENSE")
             excludes.add("/META-INF/LICENSE.txt")
@@ -67,10 +66,10 @@ dependencies {
     implementation(platform("androidx.compose:compose-bom:2025.02.00"))
     implementation(libs.bundles.compose.ui)
     implementation("androidx.compose.material:material-icons-extended")
-    implementation(libs.androidx.compose.material3)
+    implementation("androidx.compose.material3:material3")   // ✅ fixed
     implementation(libs.androidx.compose.ui.tooling.preview)
     implementation(libs.androidx.splash.screen)
-    implementation(libs.vincampp77.buildutils)
+    // implementation(libs.vincampp77.buildutils)            // ✅ removed (alias missing in your toml)
 
     // MediaPipe LLM (Offline BYOM)
     implementation("com.google.mediapipe:tasks-genai:0.10.22")
@@ -85,5 +84,5 @@ dependencies {
     implementation("com.google.mlkit:translate:17.0.3")
 
     debugImplementation(libs.androidx.compose.ui.tooling)
-    debugImplementation(libs.androidx.compose.ui.test.manifest)
+    debugImplementation("androidx.compose.ui:ui-test-manifest")  // ✅ fixed
 }
