@@ -26,7 +26,7 @@ android {
             isMinifyEnabled = false
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
-                "proguard-rules.pro",
+                "proguard-rules.pro"
             )
         }
     }
@@ -49,6 +49,12 @@ android {
     packaging {
         resources {
             excludes.add("/META-INF/{AL2.0,LGPL2.1}")
+            // MediaPipe + ML Kit একসাথে এলে duplicate license ফাইল crash প্রতিরোধ
+            excludes.add("/META-INF/DEPENDENCIES")
+            excludes.add("/META-INF/LICENSE")
+            excludes.add("/META-INF/LICENSE.txt")
+            excludes.add("/META-INF/NOTICE")
+            excludes.add("/META-INF/NOTICE.txt")
         }
     }
 }
@@ -61,10 +67,23 @@ dependencies {
     implementation(platform("androidx.compose:compose-bom:2025.02.00"))
     implementation(libs.bundles.compose.ui)
     implementation("androidx.compose.material:material-icons-extended")
-    implementation(libs.accompanist.systemuicontroller)
+    implementation(libs.androidx.compose.material3)
+    implementation(libs.androidx.compose.ui.tooling.preview)
     implementation(libs.androidx.splash.screen)
-    implementation(libs.vinchamp77.buildutils)
+    implementation(libs.vincampp77.buildutils)
+
+    // MediaPipe LLM (Offline BYOM)
     implementation("com.google.mediapipe:tasks-genai:0.10.22")
+
+    // Networking (streaming Gemini/OpenAI)
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
+
+    // Coroutines
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
+
+    // ML Kit Translation (Hybrid translator — OFFLINE mode)
+    implementation("com.google.mlkit:translate:17.0.3")
+
+    debugImplementation(libs.androidx.compose.ui.tooling)
+    debugImplementation(libs.androidx.compose.ui.test.manifest)
 }
